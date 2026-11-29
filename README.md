@@ -37,6 +37,24 @@ Values and functions you set (`a = 3`, `f(x) = x²`) are used everywhere after. 
 - A chisel-tip highlighter, sticky notes, pictures, and dotted, lined or squared paper.
 - Negative mode (I): white on black, with sticky notes that keep their colour.
 
+## Keyboard shortcuts
+
+| Key | Action |
+|---|---|
+| `D` / `F` / `G` | Marker, calligraphy nib, highlighter |
+| `E` / `N` | Eraser, neaten handwriting |
+| `M` / `S` / `T` | Maths tool, fill snapped shapes, sticky note |
+| `B` / `I` / `L` | Boards and paper, Negative mode, spotlight |
+| `[` / `]` | Adjust the spotlight size |
+| `Shift` while drawing | Draw a straight line |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
+| `Shift` + arrow | Jump most of a screen |
+| `W` or `Space` + drag | Pan the board |
+| `Ctrl` + `+` / `−` / `0` | Zoom in / out / reset |
+| `Ctrl+V` | Paste a picture |
+| `Delete` | Remove the item under the pointer |
+| `?` | Open the in-app gestures and shortcuts help |
+
 ## Download
 
 The desktop app is on the [releases page](https://github.com/zmendless/Mathboard/releases): an AppImage for Linux and an installer for Windows. It includes everything the maths needs, the handwriting reader too, so it works offline from the first start.
