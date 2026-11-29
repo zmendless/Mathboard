@@ -1,15 +1,30 @@
-# Mathboard
+<p align="center">
+  <img src="icons/app.svg" width="96" alt="">
+</p>
 
-An infinite whiteboard for students: draw smoothly with a mouse, write maths by hand, and get it typeset, solved and graphed.
-
-**[Open it in your browser](https://zmendless.github.io/Mathboard/)**, or run it yourself: `git clone https://github.com/zmendless/Mathboard && cd Mathboard && python3 serve.py`
-
-![Typing x^2-5x+6=0 with the maths tool: it is typeset and solved step by step](docs/demo.gif)
+<h1 align="center">Mathboard</h1>
 
 <p align="center">
-  <img src="docs/board.png" width="49%" alt="The welcome board: an integral worked out and a quadratic solved step by step">
-  <img src="docs/negative.png" width="49%" alt="The same board in Negative mode, white on black">
+  An infinite whiteboard for students: draw smoothly with a mouse, write maths by hand, and get it typeset, solved and graphed.
 </p>
+
+<p align="center">
+  <a href="https://zmendless.github.io/Mathboard/"><b>Open it in your browser</b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/zmendless/Mathboard/releases/latest"><b>Download for Linux or Windows</b></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/zmendless/Mathboard/actions/workflows/tests.yml"><img src="https://github.com/zmendless/Mathboard/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
+  <a href="https://github.com/zmendless/Mathboard/releases/latest"><img src="https://img.shields.io/github/v/release/zmendless/Mathboard?color=1d5fd1" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-178a3c" alt="MIT licence"></a>
+</p>
+
+<p align="center">
+  <img src="docs/demo.gif" width="860" alt="Writing the integral from 0 to pi of sin x dx by hand with a mouse, looping round it, and it turns into typeset maths with the answer, 2">
+</p>
+
+Run it yourself: `git clone https://github.com/zmendless/Mathboard && cd Mathboard && python3 serve.py`
 
 Works offline, installs as an app, and keeps every board on your own computer. No account, nothing sent to a server.
 

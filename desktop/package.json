@@ -1,7 +1,7 @@
 {
   "name": "mathboard",
   "productName": "Mathboard",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "An infinite whiteboard for smooth mouse drawing, shape snapping and handwritten maths.",
   "main": "main.js",
   "private": true,

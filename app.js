@@ -860,46 +860,17 @@
     return meta;
   }
 
-  const WELCOME = [
-    ['\\text{Welcome to Mathboard}', 46, 18],
-    ['\\text{Write maths by hand, then loop round it with the maths tool } (\\Sigma) \\text{ to typeset and work it out.}', 22, 44],
-    ['\\int_{0}^{1} x^{2}\\,dx =', 40, 34],
-    ['x^{2} - 5x + 6 = 0', 40, 380],
-    ['\\text{Loop round several lines to solve them together or check each step.}', 22, 22],
-    ['x + y = 3', 40, 18],
-    ['x - y = 1', 40, 640],
-    ['y = \\sin x', 40, 320],
-    ['\\text{Press ? for every gesture and key. Erase all this whenever you like.}', 22, 0],
-  ];
-  async function addWelcome() {
-    const openBoardId = board?.id;
-    let items;
-    try {
-      const [textRef, mathsRef] = await Promise.all([Maths.typeset('\\text{Ay}'), Maths.typeset('x + y = 3')]);
-      const sizes = await Promise.all(WELCOME.map(([tex]) => Maths.typeset(tex)));
-      let y = 110;
-      items = WELCOME.map(([tex, height, room], i) => {
-        const k = height / (tex.startsWith('\\text') ? textRef.h : mathsRef.h);
-        const item = { kind: 'equation', x: 80, y, w: sizes[i].w * k, h: sizes[i].h * k, tex, color: '#1f2328' };
-        y += item.h + room;
-        return item;
-      });
-    } catch {
-      return;
-    }
-    if (board?.id !== openBoardId || !boardReady || strokes.length) return;
-    strokes = items;
-    markDirty();
-    requestRender();
-    const [, , integral, quadratic, , sys1, sys2, curve] = items;
-    await respondTo(integral);
-    await respondTo(quadratic);
-    if (strokes.includes(sys1) && strokes.includes(sys2)) await respondToLines([sys1, sys2]);
-    await respondTo(curve);
-    undoStack = [];
-    redoStack = [];
-    renderUndoButtons();
-    notify('This is a first board to show what the maths tool does. Erase it, or press B for a new board.');
+  function showHint() {
+    const hint = document.getElementById('hint');
+    hint.hidden = false;
+    const hide = () => {
+      hint.classList.add('gone');
+      setTimeout(() => { hint.hidden = true; }, 400);
+      removeEventListener('pointerdown', hide, true);
+      removeEventListener('keydown', hide, true);
+    };
+    addEventListener('pointerdown', hide, true);
+    addEventListener('keydown', hide, true);
   }
 
   async function createFirstBoard() {
@@ -3382,7 +3353,7 @@
       if (firstRun) await createFirstBoard();
       const last = prefs.get('wb.lastBoard', null);
       await openBoard((boards.find((b) => b.id === last) || mostRecent()).id);
-      if (firstRun && !strokes.length) addWelcome();
+      if (firstRun && !strokes.length) showHint();
     } catch (err) {
       setStatus(`Couldn't open your boards${why(err)}. Nothing was changed.`);
     }

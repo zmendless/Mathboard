@@ -454,6 +454,23 @@ body.erasing .pen-only { visibility: hidden; }
 }
 #status:empty { display: none; }
 
+#hint {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  margin: 0;
+  max-width: calc(100% - 32px);
+  text-align: center;
+  font-size: 18px;
+  line-height: 1.5;
+  color: var(--muted);
+  pointer-events: none;
+  transition: opacity 0.4s var(--ease-out);
+}
+#hint span { display: block; font-size: 14px; }
+#hint.gone { opacity: 0; }
+
 .slider input[type="range"] {
   -webkit-appearance: none;
   appearance: none;

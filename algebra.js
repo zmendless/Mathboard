@@ -94,6 +94,12 @@ const Algebra = (() => {
       if (peek()?.t === '{') { i++; const e = expr(); take('}'); return e; }
       return factor(false);
     }
+    function limit() {
+      const tok = peek();
+      if (tok?.t === 'num' || tok?.t === 'var') { i++; return tok.v; }
+      if (tok?.t === 'cmd' && CONSTS[tok.v]) { i++; return CONSTS[tok.v]; }
+      return group();
+    }
 
     function expr() {
       let s = '';
@@ -303,8 +309,8 @@ const Algebra = (() => {
       if (v === 'int' && allowCalculus) {
         let lo = null, hi = null;
         for (let k = 0; k < 2; k++) {
-          if (peek()?.t === '_') { i++; lo = group(); }
-          else if (peek()?.t === '^') { i++; hi = group(); }
+          if (peek()?.t === '_') { i++; lo = limit(); }
+          else if (peek()?.t === '^') { i++; hi = limit(); }
         }
         integralDepth++;
         const f = expr();
