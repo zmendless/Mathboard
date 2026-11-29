@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.3
+
+- The end of a stroke glides into place when you let go, instead of snapping.
+- An indefinite integral set equal to a number explains why it has no single value.
+- A smoother README demo.
+
 ## 1.2.2
 
 - Exact answers for integrals of √(ax² + bx + c) and 1/√(ax² + bx + c).

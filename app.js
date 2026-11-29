@@ -1077,6 +1077,10 @@
     const framed = g?.type === 'move' ? g.obj : !g && shiftHeld ? objectHover?.obj : null;
     if (framed) drawObjectFrame(framed);
     if (g?.type === 'move') for (const guide of g.guides || []) drawGuide(guide, g.obj);
+    if (finishing) {
+      liveCtx.setTransform(dpr, 0, 0, dpr, dpr * finishing.g.off.x, dpr * finishing.g.off.y);
+      drawLiveStroke(finishing.g, finishing.g.stroke);
+    }
     if (!g) return;
     if (g.type === 'place') {
       const r = placeRect(g);
@@ -1275,6 +1279,7 @@
 
   function frame(now) {
     frameRequested = false;
+    if (finishing) stepFinishing(now);
     const g = gesture;
     if (g && g.type === 'draw') {
       if (g.pen.cornerAngle < 180 && now - g.lastMoveT > REST_MS) reel(g, now);
@@ -1287,7 +1292,7 @@
       }
     }
     drawLive();
-    if (g && g.type === 'draw') requestFrame();
+    if ((g && g.type === 'draw') || finishing) requestFrame();
   }
 
   function resize() {
@@ -1493,8 +1498,12 @@
   }
 
   function catchUp(g, t) {
+    const plan = catchUpPlan(g);
+    if (plan) while (plan.i < plan.path.length) catchUpStep(g, plan, t);
+  }
+  function catchUpPlan(g) {
     const tail = catchUpPoints(g);
-    if (!tail.length) return;
+    if (!tail.length) return null;
     const path = [], step = 1.5;
     let prev = { x: g.brush.x, y: g.brush.y };
     for (const p of tail) {
@@ -1504,15 +1513,38 @@
     }
     const left = new Float64Array(path.length);
     for (let i = path.length - 2; i >= 0; i--) left[i] = left[i + 1] + Math.hypot(path[i + 1].x - path[i].x, path[i + 1].y - path[i].y);
-    const total = left[0] + step, len0 = g.stringLen;
-    for (let i = 0; i < path.length; i++) {
-      const c = path[i], len = (len0 * left[i]) / total;
-      const dx = c.x - g.brush.x, dy = c.y - g.brush.y, d = Math.hypot(dx, dy);
-      if (d <= len) continue;
-      g.brush.x += (dx * (d - len)) / d;
-      g.brush.y += (dy * (d - len)) / d;
-      emit(g, t);
-    }
+    return { path, left, total: left[0] + step, len0: g.stringLen, i: 0 };
+  }
+  function catchUpStep(g, plan, t) {
+    const c = plan.path[plan.i], len = (plan.len0 * plan.left[plan.i]) / plan.total;
+    plan.i++;
+    const dx = c.x - g.brush.x, dy = c.y - g.brush.y, d = Math.hypot(dx, dy);
+    if (d <= len) return;
+    g.brush.x += (dx * (d - len)) / d;
+    g.brush.y += (dy * (d - len)) / d;
+    emit(g, t);
+  }
+
+  const FINISH_MS = 90;
+  let finishing = null;
+  function finishLater(g, plan) {
+    finishing = { g, plan, perFrame: Math.max(1, Math.ceil(plan.path.length / (FINISH_MS / 16))), timer: setTimeout(settleFinishing, FINISH_MS * 2) };
+    requestFrame();
+  }
+  function stepFinishing(now) {
+    const f = finishing;
+    for (let k = 0; k < f.perFrame && f.plan.i < f.plan.path.length; k++) catchUpStep(f.g, f.plan, now);
+    if (f.plan.i >= f.plan.path.length) settleFinishing();
+  }
+  function settleFinishing() {
+    const f = finishing;
+    if (!f) return;
+    clearTimeout(f.timer);
+    while (f.plan.i < f.plan.path.length) catchUpStep(f.g, f.plan, performance.now());
+    finishing = null;
+    commit([...strokes, f.g.stroke]);
+    paintCommitted(f.g.stroke);
+    drawLive();
   }
 
   function startDraw(e, pen) {
@@ -1543,8 +1575,8 @@
       st = { kind: 'shape', name: g.snap.name, pen: g.stroke.pen, color: g.stroke.color, size: g.stroke.size, z: g.stroke.z, hl: g.stroke.hl, fill, paths: g.snap.paths };
       if (st.name === 'line' || st.name === 'arrow') st = attachConnector(st);
     } else {
-      const t = performance.now();
-      catchUp(g, t);
+      const plan = catchUpPlan(g);
+      if (plan) { finishLater(g, plan); return; }
       st = g.stroke;
     }
     commit([...strokes, st]);
@@ -2142,6 +2174,7 @@
   }
 
   function endActive() {
+    settleFinishing();
     const g = gesture;
     if (!g) return;
     gesture = null;
@@ -2260,7 +2293,9 @@
   const isTyping = (el) => el && (el.tagName === 'INPUT' && el.type !== 'range' && el.type !== 'checkbox'
     || el.tagName === 'TEXTAREA' || el.isContentEditable);
 
+  window.addEventListener('pointerdown', settleFinishing, true);
   window.addEventListener('keydown', (e) => {
+    settleFinishing();
     if (isTyping(e.target)) return;
     if (e.key === 'Shift') setShiftHeld(true);
     if (e.ctrlKey || e.metaKey) {
