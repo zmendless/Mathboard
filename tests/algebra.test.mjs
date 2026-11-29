@@ -139,9 +139,9 @@ const CASES = [
   ['x^5 - x - 1 = 0', { solve: ['1.16730398'] }],
   ['x^2 + x - 1 = 0', { solve: ['(-1+sqrt(5))/2', '(-1-sqrt(5))/2'], has: '\\sqrt{5}' }],
   ['\\sin x = 0.5', { solve: ['pi/6', '5*pi/6'], has: '\\pi' }],
-  ['\\cos x = 0', { solve: ['pi/2'] }],
-  ['\\tan x = 1', { solve: ['pi/4'] }],
-  ['2\\sin x = 1', { solve: ['pi/6', '5*pi/6'] }],
+  ['\\cos x = 0', { solve: ['pi/2'], period: 'k\\pi' }],
+  ['\\tan x = 1', { solve: ['pi/4'], period: 'k\\pi' }],
+  ['2\\sin x = 1', { solve: ['pi/6', '5*pi/6'], period: '2k\\pi' }],
   ['\\log_{2} x = 3', { solve: ['8'] }],
   ['2x + 3 > 7', { solveText: 'x > 2' }],
   ['2x + 3 \\le 7', { solveText: 'x \\le 2' }],
@@ -280,6 +280,9 @@ function check(tex, want, defs = []) {
   if (want.solve || want.solveText) {
     if (got.type !== 'solve') return fail(`type ${got.type}`);
     if (want.solveText) return got.tex.includes(want.solveText) ? { ok: true } : fail('text');
+    if (want.period && !got.tex.split(/,\\quad|,\s*\\quad/).every((part) => part.trim().endsWith(` + ${want.period}`))) {
+      return fail('missing or incorrect period');
+    }
     const sols = solutions(got.tex);
     if (sols.some((s) => !s || !s.expr)) return fail("solutions can't be read back");
     const v = want.var || 'x';
