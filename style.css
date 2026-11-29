@@ -454,6 +454,16 @@ body.erasing .pen-only { visibility: hidden; }
 }
 #status:empty { display: none; }
 
+#reader-offer {
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  width: min(420px, calc(100% - 32px));
+}
+#reader-offer p { margin: 0 0 12px; line-height: 1.45; }
+.offer-actions { display: flex; gap: 8px; }
+.offer-actions .primary-btn { width: auto; flex: 1; }
+
 #hint {
   position: fixed;
   left: 50%;

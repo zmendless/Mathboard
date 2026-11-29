@@ -54,17 +54,19 @@ Values and functions you set (`a = 3`, `f(x) = x²`) are used everywhere after. 
 
 ## Download
 
-On Linux, download and start it from a terminal:
+| | |
+|---|---|
+| **Windows** | [Download the installer](https://github.com/zmendless/Mathboard/releases/latest/download/Mathboard.Setup.exe), open it, and Mathboard is in your Start menu. |
+| **Ubuntu, Debian, Mint** | [Download Mathboard.deb](https://github.com/zmendless/Mathboard/releases/latest/download/Mathboard.deb), open it, and choose **Install**. Mathboard is then in your apps. |
+| **Other Linux** | [Download Mathboard.AppImage](https://github.com/zmendless/Mathboard/releases/latest/download/Mathboard.AppImage), allow it to run as a program, and open it. It adds itself to your apps. |
+
+Or install it on Linux with one command in a terminal:
 
 ```bash
-curl -L -o Mathboard.AppImage https://github.com/zmendless/Mathboard/releases/latest/download/Mathboard.AppImage && chmod +x Mathboard.AppImage && ./Mathboard.AppImage
+curl -fsSL https://zmendless.github.io/Mathboard/install.sh | sh
 ```
 
-If it doesn't start, install FUSE 2 first (`sudo apt install libfuse2t64` on Ubuntu 24.04, `libfuse2` on older versions).
-
-The [releases page](https://github.com/zmendless/Mathboard/releases) has the AppImage and an installer for Windows. It includes everything the maths needs, the handwriting reader too, so it works offline from the first start.
-
-In Chrome or Edge you can also install the website as an app from the address bar.
+The desktop app includes everything the maths needs, the handwriting reader too, so it works offline from the first start. In Chrome or Edge you can also install the website as an app from the address bar.
 
 ## Run it from source
 

@@ -35,7 +35,10 @@ onmessage = ({ data: { id, pixels, warm } }) => {
       try {
         const [model] = await load();
         await model.generate({ inputs: new Tensor('float32', new Float32Array(SIZE * SIZE), [1, 1, SIZE, SIZE]), max_new_tokens: 2, decoder_start_token_id: START });
-      } catch {}
+        postMessage({ warmed: true });
+      } catch (err) {
+        postMessage({ warmed: false, error: String(err?.message || err) });
+      }
     });
     return;
   }

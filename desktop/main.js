@@ -177,7 +177,30 @@ app.on('second-instance', () => {
   win.focus();
 });
 
+function addToAppsMenu() {
+  const image = process.env.APPIMAGE;
+  if (process.platform !== 'linux' || !image) return;
+  try {
+    const data = process.env.XDG_DATA_HOME || path.join(app.getPath('home'), '.local', 'share');
+    const iconDir = path.join(data, 'icons', 'hicolor', '512x512', 'apps');
+    const entryDir = path.join(data, 'applications');
+    fs.mkdirSync(iconDir, { recursive: true });
+    fs.mkdirSync(entryDir, { recursive: true });
+    const icon = path.join(iconDir, 'mathboard.png');
+    if (!fs.existsSync(icon)) fs.writeFileSync(icon, fs.readFileSync(path.join(WEB_ROOT, 'icons', 'app-512.png')));
+    const entry = [
+      '[Desktop Entry]', 'Type=Application', 'Name=Mathboard',
+      'Comment=An infinite whiteboard for smooth mouse drawing and handwritten maths',
+      `Exec="${image.replace(/(["`$\\])/g, '\\\\$1')}" --no-sandbox %U`, `Icon=${icon}`, 'StartupWMClass=mathboard',
+      'Categories=Education;Math;', 'Terminal=false', '',
+    ].join('\n');
+    const file = path.join(entryDir, 'mathboard.desktop');
+    if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== entry) fs.writeFileSync(file, entry);
+  } catch {}
+}
+
 if (primary) app.whenReady().then(() => {
+  addToAppsMenu();
   protocol.handle('app', serve);
   protocol.handle('https', handleHttps);
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {

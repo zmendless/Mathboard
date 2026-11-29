@@ -873,6 +873,25 @@
     addEventListener('keydown', hide, true);
   }
 
+  async function offerReader() {
+    if (!/^https?:$/.test(location.protocol) || prefs.get('wb.readerOffer', '') === 'later' || await Maths.saved()) return;
+    const offer = $('reader-offer');
+    offer.hidden = false;
+    $('reader-later').onclick = () => { offer.hidden = true; prefs.set('wb.readerOffer', 'later'); };
+    $('reader-get').onclick = async () => {
+      offer.hidden = true;
+      setStatus('Downloading the maths reader in the background…');
+      try {
+        await Maths.warm((done, total) => {
+          setStatus(`Downloading the maths reader in the background: ${Math.round(done * 100)}% of ${Math.round(total / 1e6)} MB. Keep drawing.`);
+        });
+        notify('The maths reader is ready, offline too.');
+      } catch (err) {
+        setStatus(`Couldn't download the maths reader${mathsTrouble(err)}. It will try again when you use the maths tool.`);
+      }
+    };
+  }
+
   async function createFirstBoard() {
     const old = prefs.get('wb.strokes', null);
     const migrated = prefs.get('wb.migrated', false);
@@ -3354,6 +3373,7 @@
       const last = prefs.get('wb.lastBoard', null);
       await openBoard((boards.find((b) => b.id === last) || mostRecent()).id);
       if (firstRun && !strokes.length) showHint();
+      offerReader();
     } catch (err) {
       setStatus(`Couldn't open your boards${why(err)}. Nothing was changed.`);
     }

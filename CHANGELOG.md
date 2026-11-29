@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.1
+
+- Linux: a `.deb` package, and the AppImage adds itself to your apps menu with its icon.
+- A one-line Linux install script that opens Mathboard as an app.
+- The website offers to download the handwriting reader in the background when it opens.
+
 ## 1.2.0
 
 - Definite integrals with unbraced limits, like `\int_0^\pi \sin x \, dx`, are worked out to a number.

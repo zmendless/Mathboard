@@ -60,6 +60,7 @@ const Maths = (() => {
     worker = new Worker('maths-worker.js', { type: 'module' });
     worker.onmessage = ({ data }) => {
       if (data.progress !== undefined) { progressListener?.(data.progress, data.total); return; }
+      if (data.warmed !== undefined) { warmDone?.(data.warmed ? null : new Error(data.error)); return; }
       const job = waiting.get(data.id);
       if (!job) return;
       waiting.delete(data.id);
@@ -74,12 +75,25 @@ const Maths = (() => {
     };
   }
 
-  let warmed = false;
-  function warm() {
-    if (warmed) return;
-    warmed = true;
-    if (!worker) startWorker();
-    worker.postMessage({ warm: true });
+  let warming = null, warmDone = null;
+  function warm(onProgress) {
+    if (onProgress) progressListener = onProgress;
+    if (!warming) {
+      warming = new Promise((resolve, reject) => { warmDone = (err) => (err ? reject(err) : resolve()); });
+      warming.catch(() => { warming = null; });
+      if (!worker) startWorker();
+      worker.postMessage({ warm: true });
+    }
+    return warming;
+  }
+
+  async function saved() {
+    try {
+      if (!(await caches.has('transformers-cache'))) return false;
+      return (await (await caches.open('transformers-cache')).keys()).some((r) => r.url.endsWith('.onnx'));
+    } catch {
+      return false;
+    }
   }
 
   function read(bounds, draw, onProgress) {
@@ -181,5 +195,5 @@ const Maths = (() => {
     return typesetCache.get(tex);
   }
 
-  return { read, warm, typeset, EM_PX };
+  return { read, warm, saved, typeset, EM_PX };
 })();
