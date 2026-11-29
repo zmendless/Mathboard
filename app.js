@@ -1711,6 +1711,7 @@
       }
       if (board?.id !== openBoardId || !boardReady) return;
       tex = Algebra.fromText(tex);
+      if (tex && endsWithEquals(line)) tex = upToLastEquals(tex);
       if (!tex) { failed++; continue; }
       try {
         size = await Maths.typeset(tex);
@@ -1762,6 +1763,30 @@
       minX = Math.min(minX, p.x / st.z); minY = Math.min(minY, p.y / st.z); maxX = Math.max(maxX, p.x / st.z); maxY = Math.max(maxY, p.y / st.z);
     }
     return { minX, minY, maxX, maxY };
+  }
+
+  function endsWithEquals(line) {
+    if (line.length < 3) return false;
+    const boxes = line.map(centreBounds).sort((a, b) => b.maxX - a.maxX);
+    const [p, q] = boxes;
+    const dash = (b) => b.maxX - b.minX > 2 * Math.max(b.maxY - b.minY, 1e-6);
+    if (!dash(p) || !dash(q)) return false;
+    const w = Math.max(p.maxX - p.minX, q.maxX - q.minX), short = Math.min(p.maxX - p.minX, q.maxX - q.minX);
+    const overlap = Math.min(p.maxX, q.maxX) - Math.max(p.minX, q.minX);
+    const gap = Math.abs((p.minY + p.maxY) / 2 - (q.minY + q.maxY) / 2);
+    if (overlap < 0.6 * short || gap > 1.2 * w || gap < 0.05 * w) return false;
+    const start = Math.min(p.minX, q.minX);
+    return boxes.slice(2).every((b) => b.maxX <= start + 0.25 * w);
+  }
+  function upToLastEquals(tex) {
+    let depth = 0, last = -1;
+    for (let i = 0; i < tex.length; i++) {
+      if (tex[i] === '\\') i++;
+      else if (tex[i] === '{') depth++;
+      else if (tex[i] === '}') depth--;
+      else if (tex[i] === '=' && depth === 0) last = i;
+    }
+    return last === -1 ? tex : tex.slice(0, last + 1);
   }
 
   function writingOf(line) {
@@ -1942,6 +1967,7 @@
   function allowed(r, tex) {
     if (r.type === 'answer') return Algebra.sides(tex).length === 1 ? mathsPrefs.value : mathsPrefs.answer;
     if (r.type === 'define') return mathsPrefs.variables;
+    if (r.type === 'explain') return true;
     return mathsPrefs[r.type];
   }
 
@@ -1956,6 +1982,7 @@
     const scope = boardVariables(eq);
     const r = Algebra.respond(eq.tex, scope);
     if (!r || !allowed(r, eq.tex)) return;
+    if (r.type === 'explain') { setStatus(r.text); return; }
     const gap = eq.h * 0.35;
     if (r.type === 'answer') {
       let next;

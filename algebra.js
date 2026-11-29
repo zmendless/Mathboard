@@ -26,7 +26,8 @@ const Algebra = (() => {
   const INVERSE = { sin: 'asin', cos: 'acos', tan: 'atan', sinh: 'asinh', cosh: 'acosh', tanh: 'atanh' };
   const CONSTS = { pi: 'pi', infty: 'Infinity', theta: 'theta', alpha: 'alpha', beta: 'beta', gamma: 'gamma',
     lambda: 'lambda', mu: 'mu', phi: 'phi', omega: 'omega', sigma: 'sigma', tau: 'tau', delta: 'delta' };
-  const IGNORED = new Set(['left', 'right', 'displaystyle', 'mathrm', 'mathit', 'mathbf', 'boldsymbol', 'bm', ',', ';', '!', ' ', 'quad', 'qquad', 'big', 'Big', 'bigl', 'bigr']);
+  const NUMBERS = new Set(['pi', 'infty']);
+  const IGNORED = new Set(['left', 'right', 'displaystyle', 'mathrm', 'mathit', 'mathbf', 'boldsymbol', 'bm', ',', ';', '!', ' ', 'quad', 'qquad', 'big', 'Big', 'bigl', 'bigr', 'limits', 'nolimits']);
 
   function tokenize(tex) {
     const out = [];
@@ -88,7 +89,8 @@ const Algebra = (() => {
     const isCmd = (tok, ...names) => tok?.t === 'cmd' && names.includes(tok.v);
     let integralDepth = 0;
 
-    const atDifferential = () => integralDepth > 0 && peek()?.t === 'var' && peek().v === 'd' && peek(1)?.t === 'var';
+    const variableOf = (tok) => (tok?.t === 'var' ? tok.v : tok?.t === 'cmd' && CONSTS[tok.v] && !NUMBERS.has(tok.v) ? CONSTS[tok.v] : null);
+    const atDifferential = () => integralDepth > 0 && peek()?.t === 'var' && peek().v === 'd' && variableOf(peek(1)) !== null;
 
     function group() {
       if (peek()?.t === '{') { i++; const e = expr(); take('}'); return e; }
@@ -315,16 +317,18 @@ const Algebra = (() => {
         integralDepth++;
         const f = expr();
         integralDepth--;
-        if (!(peek()?.v === 'd' && peek(1)?.t === 'var')) throw new Unreadable('integral without dx');
-        const x = peek(1).v;
+        if (!(peek()?.t === 'var' && peek().v === 'd' && variableOf(peek(1)) !== null)) throw new Unreadable('integral without dx');
+        const x = variableOf(peek(1));
         bound.add(x);
         i += 2;
         if (lo !== null && hi !== null) {
           const exact = exactDefinite(f, lo, hi, x);
           if (exact === IMPROPER) throw new Unreadable('improper integral');
-          return exact ?? `defint(${f},${lo},${hi},${x})`;
+          return exact ?? numericDefinite(f, lo, hi, x) ?? `defint(${f},${lo},${hi},${x})`;
         }
-        return `integrate(${f},${x})`;
+        const F = N()(`integrate(${f},${x})`).toString();
+        const known = /integrate\(/.test(F) ? tableAntiderivative(f, x) : absoluteLogs(F, f, x);
+        return known ? `(${known})+integrate(0,${x})` : `integrate(${f},${x})`;
       }
       if (v === 'lim' && allowCalculus) {
         take('_'); take('{');
@@ -403,21 +407,148 @@ const Algebra = (() => {
   function exactDefinite(f, lo, hi, x) {
     try {
       const a = Number(N()(lo).evaluate().text('decimals')), b = Number(N()(hi).evaluate().text('decimals'));
-      if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
-      if (freeVars(N()(f).toString()).every((v) => v === x)) {
+      if (Number.isNaN(a) || Number.isNaN(b)) return null;
+      if (!freeVars(N()(f).toString()).every((v) => v === x)) {
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+        let F = N()(`integrate(${f},${x})`).toString();
+        if (/integrate\(/.test(F)) F = tableAntiderivative(f, x) ?? F;
+        if (/integrate\(|erf|\bSi\(|\bCi\(|\bEi\(/.test(F)) return null;
+        return `((${N()(F, { [x]: `(${hi})` })})-(${N()(F, { [x]: `(${lo})` })}))`;
+      }
+      if (Number.isFinite(a) && Number.isFinite(b)) {
         const g = N()(f).buildFunction([x]);
-        for (let k = 0; k <= 400; k++) {
+        for (let k = 1; k < 400; k++) {
           const y = g(a + ((b - a) * k) / 400);
           if (typeof y !== 'number' || !Number.isFinite(y)) return IMPROPER;
         }
       }
-      const F = N()(`integrate(${f},${x})`).toString();
+      let F = N()(`integrate(${f},${x})`).toString();
+      if (/integrate\(/.test(F)) F = tableAntiderivative(f, x) ?? F;
       if (/integrate\(|erf|\bSi\(|\bCi\(|\bEi\(/.test(F)) return null;
-      const exact = N()(`(${N()(F, { [x]: `(${hi})` })})-(${N()(F, { [x]: `(${lo})` })})`).toString();
-      const approx = Number(N()(`defint(${f},${lo},${hi},${x})`).evaluate().text('decimals'));
+      const Fn = N()(F).buildFunction([x]);
+      const limitAt = (e, inward) => {
+        const at = Number.isFinite(e)
+          ? [1e-3, 1e-6, 1e-9].map((d) => Fn(e + inward * d * Math.max(1, Math.abs(e))))
+          : [1e3, 1e6, 1e9].map((r) => Fn(Math.sign(e) * r));
+        if (at.some((v) => typeof v !== 'number' || Number.isNaN(v))) return null;
+        const [p1, p2, p3] = at;
+        if (Number.isFinite(p3) && Math.abs(p3 - p2) <= 1e-5 * Math.max(1, Math.abs(p3))) return { value: p3 };
+        if (!Number.isFinite(p3) || (Math.abs(p3) > Math.abs(p2) && Math.abs(p2) > Math.abs(p1) && Math.sign(p3) === Math.sign(p2))) {
+          return { infinite: Math.sign(p3) };
+        }
+        return null;
+      };
+      const top = limitAt(b, b > a ? -1 : 1), bottom = limitAt(a, b > a ? 1 : -1);
+      if (!top || !bottom) return null;
+      if (top.infinite || bottom.infinite) {
+        const sign = (top.infinite || 0) - (bottom.infinite || 0);
+        if (top.infinite && bottom.infinite && sign === 0) return IMPROPER;
+        return sign > 0 ? 'Infinity' : '-Infinity';
+      }
+      if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+      const end = (v) => {
+        const t = positiveAbs(N()(F, { [x]: `(${v})` }).toString());
+        const n = Number(N()(t).evaluate().text('decimals'));
+        return Number.isFinite(n) && Math.abs(n - Math.round(n)) < 1e-12 ? String(Math.round(n)) : t;
+      };
+      const exact = N()(`(${end(hi)})-(${end(lo)})`).toString();
       const value = Number(N()(exact).evaluate().text('decimals'));
-      if (!Number.isFinite(value) || (Number.isFinite(approx) && Math.abs(value - approx) > 1e-6 * Math.max(1, Math.abs(value)))) return null;
+      const expected = top.value - bottom.value;
+      if (!Number.isFinite(value) || Math.abs(value - expected) > 1e-4 * Math.max(1, Math.abs(value))) return null;
       return `(${exact})`;
+    } catch {
+      return null;
+    }
+  }
+
+  function positiveAbs(e) {
+    let out = e;
+    for (let at = out.indexOf('abs('); at !== -1; at = out.indexOf('abs(', at + 1)) {
+      let depth = 0, end = at + 3;
+      for (; end < out.length; end++) {
+        if (out[end] === '(') depth++;
+        else if (out[end] === ')' && --depth === 0) break;
+      }
+      const inner = out.slice(at + 4, end);
+      try {
+        if (!freeVars(inner).length && Number(N()(inner).evaluate().text('decimals')) > 0) out = `${out.slice(0, at)}(${inner})${out.slice(end + 1)}`;
+      } catch {}
+    }
+    return out;
+  }
+
+  function absoluteLogs(F, f, x) {
+    try {
+      if (!/\blog\(/.test(F) || !freeVars(N()(f).toString()).every((v) => v === x)) return null;
+      let out = '';
+      for (let i = 0; i < F.length;) {
+        if (F.startsWith('log(', i) && !/\w/.test(F[i - 1] ?? '')) {
+          let depth = 0, end = i + 3;
+          for (; end < F.length; end++) {
+            if (F[end] === '(') depth++;
+            else if (F[end] === ')' && --depth === 0) break;
+          }
+          const inner = F.slice(i + 4, end);
+          const h = N()(inner).buildFunction([x]);
+          const alwaysPositive = [-4.1, -2.3, -0.7, 0.3, 1.9, 3.6].every((t) => h(t) > 0);
+          out += /^abs\(/.test(inner) || alwaysPositive ? `log(${inner})` : `log(abs(${inner}))`;
+          i = end + 1;
+        } else {
+          out += F[i++];
+        }
+      }
+      const g = N()(f).buildFunction([x]), Fn = N()(out).buildFunction([x]);
+      const negatives = [-0.7, -2.3, -4.1].filter((t) => Number.isFinite(g(t)));
+      if (!negatives.length) return null;
+      const ok = negatives.every((t) => Math.abs((Fn(t + 1e-5) - Fn(t - 1e-5)) / 2e-5 - g(t)) < 1e-5 * Math.max(1, Math.abs(g(t))));
+      return ok ? N()(out).toString() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function tableAntiderivative(f, x) {
+    try {
+      if (!freeVars(N()(f).toString()).every((v) => v === x)) return null;
+      const g = N()(f).buildFunction([x]);
+      const fraction = (v) => {
+        for (let d = 1; d <= 12; d++) if (Math.abs(v * d - Math.round(v * d)) < 1e-9) return `${Math.round(v * d)}/${d}`;
+        return null;
+      };
+      for (const inverse of [false, true]) {
+        const q = (t) => (inverse ? 1 / g(t) ** 2 : g(t) ** 2);
+        const [q3, q4, q6] = [q(3), q(4), q(6)];
+        const a = ((q6 - q4) / 2 - (q4 - q3)) / 3, b = q4 - q3 - 7 * a, c = q3 - 9 * a - 3 * b;
+        if (![a, b, c].every(Number.isFinite) || a <= 0) continue;
+        if (![5, 8, -5].every((t) => Math.abs(q(t) - (a * t * t + b * t + c)) < 1e-8 * Math.max(1, Math.abs(q(t))))) continue;
+        const [A, B, C] = [a, b, c].map(fraction);
+        if (!A || !B || !C || Math.abs(c - (b * b) / (4 * a)) < 1e-12) continue;
+        const p = `((${A})*${x}^2+(${B})*${x}+(${C}))`, u = `(${x}+(${B})/(2*(${A})))`;
+        const ln = `log(abs(sqrt(${A})*${u}+sqrt(${p})))`;
+        const F = inverse ? `${ln}/sqrt(${A})` : `${u}*sqrt(${p})/2+((${C})-(${B})^2/(4*(${A})))/(2*sqrt(${A}))*${ln}`;
+        const Fn = N()(F).buildFunction([x]);
+        const ok = [0.3, 1.7, -0.9, 2.4, -2.1, 3.5, 5.5].filter((t) => q(t) > 0 && g(t) > 0).every((t) => {
+          const slope = (Fn(t + 1e-5) - Fn(t - 1e-5)) / 2e-5;
+          return Math.abs(slope - g(t)) < 1e-5 * Math.max(1, Math.abs(g(t)));
+        });
+        if (ok) return N()(F).toString();
+      }
+    } catch {}
+    return null;
+  }
+
+  function numericDefinite(f, lo, hi, x) {
+    try {
+      if (Number.isFinite(Number(N()(`defint(${f},${lo},${hi},${x})`).evaluate().text('decimals')))) return null;
+    } catch {}
+    try {
+      const a = Number(N()(lo).evaluate().text('decimals')), b = Number(N()(hi).evaluate().text('decimals'));
+      if (!Number.isFinite(a) || !Number.isFinite(b) || !freeVars(N()(f).toString()).every((v) => v === x)) return null;
+      const g = N()(f).buildFunction([x]), n = 2000, h = (b - a) / n;
+      let sum = g(a) + g(b);
+      for (let k = 1; k < n; k++) sum += (k % 2 ? 4 : 2) * g(a + k * h);
+      const value = (sum * h) / 3;
+      return Number.isFinite(value) ? `(${Number(value.toPrecision(12))})` : null;
     } catch {
       return null;
     }
@@ -452,12 +583,15 @@ const Algebra = (() => {
       .replace(/\\mathrm\{a(sin|cos|tan)\}/g, '\\arc$1')
       .replace(/\\mathrm\{(sin|cos|tan|sec|csc|cot|sinh|cosh|tanh|exp)\}/g, '\\$1')
       .replace(/\\mathrm\{abs\}\\left\(([^()]*)\\right\)/g, '\\left|$1\\right|')
+      .replace(/\\ln\\left\(\\left\|([^|]*)\\right\|\\right\)/g, '\\ln\\left|$1\\right|')
       .replace(/\\frac\{\\left\(((?:(?!\\right\)\}).)*)\\right\)\}/g, (all, inner) =>
         ((inner.match(/\\left\(/g) || []).length === (inner.match(/\\right\)/g) || []).length ? `\\frac{${inner}}` : all))
       .replace(/(\d+|[A-Za-z])\^\{\\frac\{1\}\{(\d+)\}\}/g, '\\sqrt[$2]{$1}')
       .replace(/(\d) \\cdot (?=[A-Za-z\\(])/g, '$1')
       .replace(/([A-Za-z}]) \\cdot (?=[A-Za-z\\])/g, '$1 ')
-      .replace(/\\right\) \\cdot (?=[A-Za-z\\])/g, '\\right) ');
+      .replace(/\\right\) \\cdot (?=[A-Za-z\\])/g, '\\right) ')
+      .replace(/\\sqrt\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\} ([a-z])(?![\w{^])/g, '$2 \\sqrt{$1}')
+      .replace(/(e\^\{[^{}]*\}|\\(?:ln|sin|cos|tan)\\left\([^()]*\\right\)) ([a-z](?:\^\{[^{}]*\})?)(?![\w{^])/g, '$2 $1');
   }
 
   function decimal(e) {
@@ -907,13 +1041,17 @@ const Algebra = (() => {
         }
         if (/\bi\b/.test(e)) e = N()(`expand(${e})`).toString();
         if (/\b(sum|limit|integrate|defint|diff)\(/.test(e)) return null;
-        return { type: 'answer', tex: answerTeX(e) };
+        const tex = answerTeX(e);
+        return /\bnull\b/.test(tex) ? null : { type: 'answer', tex };
       }
       if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
       if (plot(tex, scope)) return { type: 'graph' };
       if (FUNCTION_HEAD.test(parts[0])) return null;
       const l = read(parts[0]), r = read(parts[1]);
       if (!l || !r) return null;
+      if (/\bintegrate\(/.test(l + r)) {
+        return { type: 'explain', text: 'An integral without limits has a + C, so it has no single value. Add limits, such as 0 and 1, to work it out.' };
+      }
       if (/^[A-Za-z]\w*$/.test(l) && !freeVars(sub(r, vals).toString()).length) {
         return { type: 'define', name: parts[0], value: niceTeX(sub(r, vals).toString()) };
       }

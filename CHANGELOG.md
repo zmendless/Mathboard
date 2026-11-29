@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.2
+
+- Exact answers for integrals of √(ax² + bx + c) and 1/√(ax² + bx + c).
+- Integrals in θ and other Greek letters.
+- Infinite integrals answer ∞; convergent improper integrals are worked out; integrals with no formula get a decimal.
+- Textbook forms: ln|x| + C, x eˣ, −x cos x.
+- The handwriting reader no longer invents a right-hand side after a written =, and reads limits written above and below ∫.
+- A new README banner.
+
 ## 1.2.1
 
 - Linux: a `.deb` package, and the AppImage adds itself to your apps menu with its icon.

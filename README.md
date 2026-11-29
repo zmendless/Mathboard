@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="icons/app.svg" width="96" alt="">
+  <img src="docs/banner.png" width="900" alt="Mathboard: handwritten maths. Write maths by hand with a mouse; it is typeset, solved and graphed for you. Works offline, no account, free and open source.">
 </p>
-
-<h1 align="center">Mathboard</h1>
 
 <p align="center">
   An infinite whiteboard for students: draw smoothly with a mouse, write maths by hand, and get it typeset, solved and graphed.

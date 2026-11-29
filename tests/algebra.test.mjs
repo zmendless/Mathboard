@@ -197,6 +197,28 @@ const CASES = [
   ['\\int_0^\\pi x \\sin x dx =', { answer: 'pi' }],
   ['\\int_1^e \\frac{1}{x} dx =', { answer: '1' }],
   ['\\int_0^\\infty e^{-x} dx =', { answer: '1' }],
+  ['\\int_0^{\\frac{\\pi}{4}} \\tan\\theta \\, d\\theta =', { answer: 'log(2)/2' }],
+  ['\\int \\cos\\theta \\, d\\theta =', { answerText: '\\sin\\left(\\theta\\right)+C' }],
+  ['\\int_0^{\\frac{\\pi}{2}} \\tan\\theta \\, d\\theta =', { answerText: '\\infty' }],
+  ['\\int_0^1 \\frac{1}{x} dx =', { answerText: '\\infty' }],
+  ['\\int_1^\\infty \\frac{1}{x} dx =', { answerText: '\\infty' }],
+  ['\\int_0^1 \\frac{1}{\\sqrt{x}} dx =', { answer: '2' }],
+  ['\\int_1^\\infty \\frac{1}{x^2} dx =', { answer: '1' }],
+  ['\\int_{-1}^{1} \\frac{1}{x^2} dx =', { none: true }],
+  ['\\int\\limits_{0}^{1}\\sqrt{1+x^{2}}dx=', { answer: '(sqrt(2)+log(1+sqrt(2)))/2' }],
+  ['\\int \\sqrt{1+x^2} dx =', { answerText: '\\frac{x \\sqrt{x^{2}+1}}{2}+\\frac{\\ln\\left|\\sqrt{x^{2}+1}+x\\right|}{2} + C' }],
+  ['\\int \\frac{1}{\\sqrt{x^2+4}} dx =', { antiderivative: '1/sqrt(x^2+4)' }],
+  ['\\int_2^3 \\frac{1}{\\sqrt{x^2-1}} dx =', { answer: 'log(3+2*sqrt(2))-log(2+sqrt(3))' }],
+  ['\\int_0^2 \\sqrt{x^2+2x+5} dx =', { answer: '3*sqrt(13)/2-sqrt(5)/2+2*log(3+sqrt(13))-2*log(1+sqrt(5))' }],
+  ['\\int_0^1 e^{x^2} dx =', { answerText: '\\approx1.46265' }],
+  ['\\int \\sqrt{1+4x^2} dx = 1', { explain: true }],
+  ['\\int x \\, dx = 2', { explain: true }],
+  ['\\int \\sqrt{1+4x^2} dx =', { answerText: '\\frac{x \\sqrt{4x^{2}+1}}{2}+\\frac{\\ln\\left|\\sqrt{4x^{2}+1}+2x\\right|}{4} + C' }],
+  ['\\int \\frac{1}{x} dx =', { answerText: '\\ln\\left|x\\right| + C' }],
+  ['\\int \\frac{2x}{x^2+1} dx =', { answerText: '\\ln\\left(x^{2}+1\\right) + C' }],
+  ['\\int x \\sin x \\, dx =', { answerText: '-x \\cos\\left(x\\right)+\\sin\\left(x\\right) + C' }],
+  ['\\int \\ln x \\, dx =', { answerText: 'x \\ln\\left(x\\right)-x + C' }],
+  ['\\int_0^a x \\, dx = 2', { solve: ['-2', '2'], var: 'a' }],
   ['\\sum_{k=1}^{10} k =', { answer: '55' }],
   ['\\sum_{n=1}^{5} n^2 =', { answer: '55' }],
   ['\\sum_{i=0}^{4} 2^{i} =', { answer: '31' }],
@@ -265,6 +287,7 @@ function check(tex, want, defs = []) {
   if (got && /\d{7,}/.test(got.tex || '')) return fail('long-digit approximation in the answer');
   if (want.has && !(got?.tex || '').includes(want.has)) return fail(`answer lacks ${want.has}`);
   if (want.none) return got === null ? { ok: true } : fail('expected nothing');
+  if (want.explain) return got?.type === 'explain' ? { ok: true } : fail(`type ${got?.type}`);
   if (!got) return fail('no response');
   if (want.define) return got.type === 'define' ? { ok: true } : fail(`type ${got.type}`);
   if (want.graph) return got.type === 'graph' ? { ok: true } : fail(`type ${got.type}`);
