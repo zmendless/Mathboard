@@ -51,6 +51,7 @@
         "AppImage"
       ],
       "category": "Graphics",
+      "artifactName": "${productName}.${ext}",
       "syncDesktopName": true
     },
     "win": {

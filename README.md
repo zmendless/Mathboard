@@ -54,7 +54,15 @@ Values and functions you set (`a = 3`, `f(x) = x²`) are used everywhere after. 
 
 ## Download
 
-The desktop app is on the [releases page](https://github.com/zmendless/Mathboard/releases): an AppImage for Linux and an installer for Windows. It includes everything the maths needs, the handwriting reader too, so it works offline from the first start.
+On Linux, download and start it from a terminal:
+
+```bash
+curl -L -o Mathboard.AppImage https://github.com/zmendless/Mathboard/releases/latest/download/Mathboard.AppImage && chmod +x Mathboard.AppImage && ./Mathboard.AppImage
+```
+
+If it doesn't start, install FUSE 2 first (`sudo apt install libfuse2t64` on Ubuntu 24.04, `libfuse2` on older versions).
+
+The [releases page](https://github.com/zmendless/Mathboard/releases) has the AppImage and an installer for Windows. It includes everything the maths needs, the handwriting reader too, so it works offline from the first start.
 
 In Chrome or Edge you can also install the website as an app from the address bar.
 
