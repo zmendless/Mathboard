@@ -1,0 +1,22 @@
+pkgbase = mathboard-bin
+	pkgdesc = Infinite whiteboard that typesets and solves handwritten maths
+	pkgver = 1.2.3
+	pkgrel = 1
+	url = https://github.com/zmendless/Mathboard
+	arch = x86_64
+	license = MIT
+	depends = gtk3
+	depends = nss
+	depends = alsa-lib
+	depends = libxss
+	depends = libxtst
+	depends = libsecret
+	depends = xdg-utils
+	provides = mathboard
+	conflicts = mathboard
+	source = Mathboard-1.2.3.deb::https://github.com/zmendless/Mathboard/releases/download/v1.2.3/Mathboard.deb
+	source = LICENSE-1.2.3::https://raw.githubusercontent.com/zmendless/Mathboard/v1.2.3/LICENSE
+	sha256sums = b095cb3661b690914f7dd647a4a5b6dcff2d0b5f40efd1a93ecdc50ff25c535e
+	sha256sums = 5b2e41b6fae3d8ab5363d37ef461bf01b53e47a5d81d7a189a081989bf9051b8
+
+pkgname = mathboard-bin

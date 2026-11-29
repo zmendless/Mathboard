@@ -4,8 +4,9 @@ import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const here = path.dirname(new URL(import.meta.url).pathname);
+const here = path.dirname(fileURLToPath(import.meta.url));
 const { files, licences } = JSON.parse(await readFile(path.join(here, 'maths-files.json'), 'utf8'));
 const out = path.join(here, 'maths-files');
 await mkdir(path.join(out, 'licences'), { recursive: true });

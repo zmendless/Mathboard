@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.zmendless.Mathboard</id>
+  <name>Mathboard</name>
+  <summary>Write maths by hand and get it worked out</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.zmendless">
+    <name>zmendless</name>
+  </developer>
+  <description>
+    <p>An infinite whiteboard for maths. Write with a mouse or pen, draw a loop round it, and it is typeset and worked out.</p>
+    <ul>
+      <li>Answers, exact equation solving, inequalities, systems, matrices, limits and integrals</li>
+      <li>Step-by-step working for linear and quadratic equations, and a check on each line of your own working</li>
+      <li>Graphs with their roots and turning points marked</li>
+      <li>Smooth mouse ink, shape snapping, sticky notes, pictures and a highlighter</li>
+    </ul>
+    <p>The handwriting reader runs on your computer, so nothing you write is sent anywhere, and it works offline.</p>
+  </description>
+  <launchable type="desktop-id">io.github.zmendless.Mathboard.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Handwritten maths, worked out</caption>
+      <image>https://raw.githubusercontent.com/zmendless/Mathboard/main/docs/screenshot.png</image>
+    </screenshot>
+  </screenshots>
+  <url type="homepage">https://github.com/zmendless/Mathboard</url>
+  <url type="bugtracker">https://github.com/zmendless/Mathboard/issues</url>
+  <url type="vcs-browser">https://github.com/zmendless/Mathboard</url>
+  <categories>
+    <category>Education</category>
+    <category>Math</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <releases>
+    <release version="1.2.3" date="2026-11-29">
+      <description>
+        <p>Strokes finish smoothly, and an indefinite integral set equal to a number explains why it has no single value.</p>
+      </description>
+    </release>
+  </releases>
+</component>
