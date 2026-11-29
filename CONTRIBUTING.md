@@ -2,6 +2,8 @@
 
 Thanks for helping with Mathboard. Small, focused changes are the easiest to review.
 
+New to the code? [ARCHITECTURE.md](ARCHITECTURE.md) explains what each file does and how a loop becomes an answer.
+
 ## Run it
 
 ```bash
