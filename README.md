@@ -65,6 +65,7 @@ curl -fsSL https://zmendless.github.io/Mathboard/install.sh | sh
 ```
 
 The desktop app includes everything the maths needs, the handwriting reader too, so it works offline from the first start. In Chrome or Edge you can also install the website as an app from the address bar.
+On the website, download the handwriting reader while online before using handwriting recognition offline.
 
 ## Run it from source
 
