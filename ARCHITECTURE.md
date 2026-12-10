@@ -16,7 +16,7 @@ Mathboard is a static site with no build step and no framework: plain JavaScript
 | `maths.js` | Handwriting to LaTeX (through the worker) and LaTeX to typeset pictures (MathJax). |
 | `maths-worker.js` | Runs the handwriting reader (TexTeller 3 through transformers.js) off the main thread. |
 | `algebra.js` | Works the maths out: answers, solving, integrals, working, step checking and graphs, using nerdamer. |
-| `store.js` | Saves boards in IndexedDB, falling back to localStorage. |
+| `store.js` | Saves boards in IndexedDB. Falls back to localStorage only if opening IndexedDB fails, not if a later save fails. |
 | `sounds.js` | The quiet interface sounds. |
 | `sw.js` | The service worker: the app's files network first, pinned libraries from the cache. |
 | `serve.py` | A local server for development, with the headers the maths reader needs. |
