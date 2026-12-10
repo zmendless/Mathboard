@@ -25,6 +25,7 @@
 Run it yourself: `git clone https://github.com/zmendless/Mathboard && cd Mathboard && python3 serve.py`
 
 Works offline, installs as an app, and keeps every board on your own computer. No account, nothing sent to a server.
+Importing a backup adds new copies of its boards without replacing existing boards.
 
 ## Maths
 
