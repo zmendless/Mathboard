@@ -1,4 +1,11 @@
 node_modules/
 __pycache__/
 desktop/dist/
+overlay/dist/
 desktop/maths-files/
+native-overlay/dist/
+native-overlay/mathboard-overlay
+native-overlay/mathboard-overlay-pardus
+native-overlay/*.rejected
+native-overlay/tests/inktest
+native-overlay/tests/shapetest
