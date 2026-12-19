@@ -74,6 +74,8 @@ python3 serve.py
 
 Then open http://127.0.0.1:8765/. It is a static site, so any static host works too (it runs under a sub-path such as `/Mathboard/`). Boards belong to the address they were drawn at: move them with **Boards → Export backup of all boards** and **Import backup…**.
 
+To use a different port, run `python3 serve.py 9000` and open http://127.0.0.1:9000/.
+
 The desktop app wraps the same files in Electron:
 
 ```bash
