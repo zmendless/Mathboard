@@ -12,6 +12,8 @@
 //   mathboard-overlay --bench    draw test strokes, print how long frames took, and quit
 #include "icons.h"
 #include "ink.h"
+#include "pngfile.h"
+#include "portal.h"
 #include "shapes.h"
 #include "text.h"
 #include <X11/Xatom.h>
@@ -23,6 +25,7 @@
 #include <X11/extensions/Xrandr.h>
 #include <X11/extensions/shape.h>
 #include <X11/keysym.h>
+#include <fcntl.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -34,7 +37,9 @@
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 // ---- Pens (as in Mathboard's PEN_DEFAULTS) ----
 
@@ -61,11 +66,11 @@
 #define FRAME_MS 8   // timed work (animations, reeling, the hold ring) at most this often: 125 times a second
 
 // Shape snapping (app.js: SNAP_*, HOLD_RING_DELAY): hold still at the end of a stroke and it becomes a shape.
-#define SNAP_HOLD_MS 550     // this still
+#define SNAP_HOLD_MS 900     // this still (longer than Mathboard's 550 ms: a pause while writing kept turning into a shape)
 #define SNAP_STILL_PX 6      // moving less than this is still
 #define SNAP_MAX_LENGTH 5000 // longer strokes are writing, not shapes
 #define SNAP_CANCEL_PX 10    // moving this far from where it snapped undoes it (a line or arrow follows instead)
-#define HOLD_RING_DELAY 0.3  // the ring that fills while holding shows after this much of the hold
+#define HOLD_RING_DELAY 0.45 // the ring that fills while holding shows after this much of the hold (about 400 ms)
 
 enum { MARKER, NIB, HIGHLIGHTER, ERASER };
 typedef struct { InkLook look; int hl; uint32_t color; const uint32_t *colors; int straight; } Pen; // straight: lines only
@@ -90,6 +95,7 @@ typedef struct { double x, y; } P2;
 static struct {
   Display *dpy; int screen; Window root, win; Visual *visual; Colormap cmap; int depth, argb, compositor;
   int W, H, win_x, win_y;            // the board's size and where it is on the screen
+  int xwayland;                      // an X server inside a Wayland desktop: the screen can't be read
   int mapped, unmap_expected;        // the board is shown; we hid it ourselves
   XImage *img; XShmSegmentInfo shm; int use_shm, shm_busy, shm_event; GC gc;
   int xi_opcode;
@@ -132,6 +138,26 @@ static struct {
   long frames; double frame_start, frame_ms_sum, frame_ms_max, fps_t0; long fps_frames; char fps_text[32];
   Rect fps_box;
   char eraser_devices[64]; // device ids whose name has "eraser"
+
+  // Snip: a still picture of the screen, a part of it chosen by dragging, saved and put on the clipboard
+  struct {
+    int on;               // 1: choosing the part, 2: taken (the flash fading), 3: reading the screen,
+                          // 4: waiting for the desktop's picture (Wayland), 5: for its own screenshot tool's
+    double asked_t, again_t; // when the desktop was asked (4, 5); when to ask it again, if it showed its question
+    int was_drawing, dragging, touch, asked_again, fronted; long id;
+    double ax, ay, bx, by; // the drag, on the board
+    Rect sel, hint_box, cancel_box; // the part chosen; where the hint is, and its Cancel button
+    uint32_t *shot;       // the screen as it was, the board's size
+    uint32_t *taken; int taken_w, taken_h; // the part taken, shown enlarged once the snip ends
+    uint32_t *taken_back; int taken_x, taken_y; // and the screen it was taken from (the board's size), where it was
+    uint32_t *hint; int hint_w, hint_h; // the hint, drawn once
+    double flash;         // animated: 1 .. 0 once taken
+  } snip;
+  struct { uint8_t *data; size_t n; Time time; } clip; // what we put on the clipboard (a PNG), and when
+  Time event_time;        // the X server's time of the last input (taking the clipboard needs one)
+  double close_armed;     // Close was pressed once: until when a second press closes (0: not armed)
+  long changes, saved_changes; double change_t; // the drawing changed (counted), as saved, and when last
+  Atom a_clipboard, a_targets, a_png, a_timestamp, a_save_targets, a_clip_manager;
 } S;
 
 static double now_ms(void) {
@@ -156,6 +182,17 @@ static void *xalloc(size_t n) {
 // The menu's and settings panel's size: 1, 1.25, 1.5 or 2 (the "Menu size" setting).
 static double UI = 1;
 static int px(double v) { return (int)lround(v * UI); }
+
+// Words are in Turkish when the system's language is (Pardus, in Turkish schools), else in English.
+static int TR;
+static const char *L(const char *en, const char *tr) { return TR ? tr : en; }
+static void pick_language(void) {
+  const char *vars[] = { "LC_ALL", "LC_MESSAGES", "LANG" };
+  for (int i = 0; i < 3; i++) {
+    const char *v = getenv(vars[i]);
+    if (v && *v) { TR = !strncmp(v, "tr", 2); return; }
+  }
+}
 
 // ---- Pixels ----
 
@@ -250,16 +287,27 @@ static void draw_text(int x0, int y0, const char *s, uint32_t color) {
   }
 }
 
+// A snip, shown enlarged on the board after it's taken, to draw on: its pixels (src), and the board's background
+// made from it (view: the picture fitted to the board, on dark grey). The scissors, lit meanwhile, go back.
+static struct {
+  uint32_t *src; int w, h;
+  uint32_t *view;
+  uint32_t *back; int bw, bh, sx, sy; // the screen it was taken from (the part at sx, sy in it), round it (or NULL)
+  int *aside, naside;         // the drawing that was there before, set aside while it's shown
+} Z;
+
+static void composite_snip(Rect r);
 static void composite(Rect r) {
+  if (S.snip.shot) { composite_snip(r); return; }
   int live = S.g.active && !S.g.erase;
   int livehl = live && S.g.pen->hl, snapped = live && S.g.snapped; // snapped: only the shape (in tip) shows
   uint32_t livec = live ? S.g.pen->color : 0;
   for (int y = r.y0; y < r.y1; y++) {
     size_t row = (size_t)y * S.W;
-    uint32_t *out = S.fb + row, *ink = S.ink + row, *hl = S.hl + row, *bg = S.bg ? S.bg + row : NULL;
+    uint32_t *out = S.fb + row, *ink = S.ink + row, *hl = S.hl + row, *bg = Z.view ? Z.view + row : S.bg ? S.bg + row : NULL;
     uint8_t *lv = S.live.px + row, *tp = S.tip.px + row, *fx = S.fx.px + row;
     for (int x = r.x0; x < r.x1; x++) {
-      uint32_t o = S.paper ? paper_at(x, y) : bg ? bg[x] : 0, h = hl[x], k = ink[x];
+      uint32_t o = S.paper && !Z.view ? paper_at(x, y) : bg ? bg[x] : 0, h = hl[x], k = ink[x];
       if (live) {
         unsigned c = lv[x] > tp[x] && !snapped ? lv[x] : tp[x];
         if (c) { if (livehl) h = over(premul(livec, c), h); else k = over(premul(livec, c), k); }
@@ -326,6 +374,7 @@ static void redraw_region(Rect r) {
 }
 
 static void push_op(int *ids, int n, int alive) {
+  S.changes++; S.change_t = now_ms();
   for (int i = S.nops - S.undone; i < S.nops; i++) free(S.ops[i].ids); // a new change drops what could be redone
   S.nops -= S.undone; S.undone = 0;
   if (S.nops == S.cap_ops) { S.cap_ops = S.cap_ops ? S.cap_ops * 2 : 64; S.ops = realloc(S.ops, sizeof(Op) * S.cap_ops); }
@@ -333,6 +382,7 @@ static void push_op(int *ids, int n, int alive) {
 }
 
 static void apply_op(Op *op, int forward) {
+  S.changes++; S.change_t = now_ms();
   Rect r = { 0, 0, 0, 0 };
   for (int i = 0; i < op->n; i++) {
     Stroke *st = &S.strokes[op->ids[i]];
@@ -737,9 +787,9 @@ static void settle(void) {
 
 // Mathboard's screen menu (style.css, html.screen #toolbar), with its buttons, colours, shadow and icons, laid out
 // two wide: the grip across the top, then the buttons in pairs. While drawing is off it folds to the grip, the
-// pens and close (the overlay's short menu, overlay/launcher.html), close taking the eraser's place.
+// pens and its last line (Snip and close): the rows between fold away and the last line rides up with the bottom.
 enum { R_GRIP, R_MARKER, R_NIB, R_HL, R_ERASER, R_SEP1, R_C0, R_C1, R_C2, R_C3, R_SEP2, R_UNDO, R_REDO, R_SEP3,
-       R_PAPER, R_CLEAR, R_SETTINGS, R_HIDE, R_FILL, R_CLOSE, NROWS };
+       R_PAPER, R_CLEAR, R_SETTINGS, R_HIDE, R_SNIP, R_CLOSE, NROWS };
 // Sizes at 100%; all of them grow with the menu size (px).
 #define COL_W px(36)       // a column is a pen wide
 #define COL_X px(5)        // where the first column starts: 4px of padding and a 1px border
@@ -754,8 +804,7 @@ enum { R_GRIP, R_MARKER, R_NIB, R_HL, R_ERASER, R_SEP1, R_C0, R_C1, R_C2, R_C3, 
 #define GRIP_H px(14)      // the dots to drag by
 #define RADIUS px(10)      // the bar's corners
 #define CELL_RADIUS (8 * UI) // a button's
-#define EXTRAS_H TOOL_H    // the short menu's close button, beside the highlighter
-#define SHADOW px(36)      // room round the bar for its shadow, when the window can be see-through
+#define SHADOW px(36)    // room round the bar for its shadow, when the window can be see-through
 #define SAVED_MENU "menu-position"
 // --bar, --bar-on, --bar-tool and --bar-fg; the others are black at some alpha: --bar-icon, --bar-faint,
 // --bar-hover, --bar-dim, --bar-ring and --bar-sep.
@@ -772,9 +821,9 @@ static struct {
   int x, y;              // the bar's top left corner on the screen
   int row_y[NROWS], row_h[NROWS], full_h, short_h;
   uint32_t *bg, *bgs[2]; // the bar and its shadow at full height (bgs: with and without the colours, drawn once)
-  uint32_t *deco, *xdeco; // pre-drawn marks in their own colours (dots, lines, colours), full menu and short menu's extras
-  Cover cov, glyph, xglyph; // a scratch mask; the icons, coloured as they're shown (full menu, extras)
-  double fold, rows_a, extras_a, sel_x, sel_y; // animated: 0 full .. 1 folded; fading rows; the selected pen's highlight
+  uint32_t *deco;        // pre-drawn marks in their own colours (dots, lines, colours)
+  Cover cov, glyph;      // a scratch mask; the icons, coloured as they're shown
+  double fold, rows_a, sel_x, sel_y; // animated: 0 full .. 1 folded; fading rows; the selected pen's highlight
   double hover[NROWS];   // animated: how lit up each button is by the pointer
   int hovered;           // the button under the pointer, or -1
   int dirty, band_y0, band_y1, key[10], shown_h; // dirty: repaint it all; band: repaint just these rows
@@ -799,14 +848,16 @@ static struct {
 enum { LINE_A = 20, PHOVER_A = 11, SELECTED_A = 20, TRACK_A = 36 };
 enum { W_THICK, W_SLIDER, W_CHECK, W_SIZE, W_RESET };
 enum { SL_SIZE, SL_STAB, SL_NIB, SL_ERASER };
-enum { CK_SHARP, CK_STRING, CK_STRAIGHT, CK_ERASE_HL };
+enum { CK_SHARP, CK_STRING, CK_STRAIGHT, CK_ERASE_HL, CK_FILL };
 static const int MENU_SIZES[] = { 100, 125, 150, 200 };
-static const char *TOOL_TITLES[] = { "Marker", "Calligraphy nib", "Highlighter", "Eraser" };
-static const struct { const char *label, *unit; double min, max, step; } SLIDER[] = {
-  [SL_SIZE] = { "Thickness", " px", 1, 40, 0.5 }, [SL_STAB] = { "Stabiliser", " px", 0, 60, 1 },
-  [SL_NIB] = { "Nib angle", "\xc2\xb0", 0, 175, 5 }, [SL_ERASER] = { "Size", " px", 3, 40, 1 }, // the eraser's radius, shown across
+// Words in English and Turkish (TR: the system's language is Turkish), as { English, Turkish }.
+static const char *TOOL_TITLES[][2] = { { "Marker", "Kalem" }, { "Calligraphy nib", "Hat kalemi" }, { "Highlighter", "Fosforlu kalem" }, { "Eraser", "Silgi" } };
+static const struct { const char *label[2], *unit; double min, max, step; } SLIDER[] = {
+  [SL_SIZE] = { { "Thickness", "Kalınlık" }, " px", 1, 40, 0.5 }, [SL_STAB] = { { "Stabiliser", "Titreme düzeltme" }, " px", 0, 60, 1 },
+  [SL_NIB] = { { "Nib angle", "Uç açısı" }, "°", 0, 175, 5 }, [SL_ERASER] = { { "Size", "Boyut" }, " px", 3, 40, 1 }, // the eraser's radius, shown across
 };
-static const char *CHECK_LABEL[] = { "Sharp ends", "Show stabiliser string", "Straight lines", "Erase highlighter only" };
+static const char *CHECK_LABEL[][2] = { { "Sharp ends", "Sivri uçlar" }, { "Show stabiliser string", "Düzeltme ipini göster" },
+  { "Straight lines", "Düz çizgiler" }, { "Erase highlighter only", "Yalnızca fosforluyu sil" }, { "Fill closed shapes", "Kapalı şekilleri doldur" } };
 
 typedef struct { int kind, key; double x, y, w, h; } Widget; // where, in CSS px from the panel's top left
 static struct {
@@ -829,17 +880,18 @@ static int is_sep(int r) { return r == R_SEP1 || r == R_SEP2 || r == R_SEP3; }
 static int row_width(int r) { return r == R_GRIP ? BAR_W - 2 * COL_X - px(8) : is_pen(r) ? COL_W : is_sep(r) ? BAR_W - 2 * COL_X - px(12) : is_swatch(r) ? px(32) : BTN; }
 static int col_x(int c) { return COL_X + c * (COL_W + GAP); }
 static int row_height(int r) { return r == R_GRIP ? GRIP_H : is_pen(r) ? TOOL_H : is_sep(r) ? SEP_H : is_swatch(r) ? SWATCH_H : BTN; }
-static int row_in_short(int r) { return r <= R_HL; }
+static int row_at_bottom(int r) { return r == R_SNIP || r == R_CLOSE; } // the last line, which stays with the bottom
+static int row_in_short(int r) { return r <= R_ERASER || row_at_bottom(r); }
 static int row_selected(int r) { return is_pen(r) && r - R_MARKER == S.tool; }
 static int row_disabled(int r) { return (r == R_UNDO && S.nops - S.undone <= 0) || (r == R_REDO && S.undone <= 0); }
 static int row_on(int r) { // the paper button while it's on, the settings button while they're open, the current colour
-  return (r == R_PAPER && S.paper) || (r == R_FILL && S.fill) || (r == R_SETTINGS && panel_is_open()) || (is_swatch(r) && S.tool < ERASER && pens[S.tool].colors[r - R_C0] == pens[S.tool].color);
+  return (r == R_PAPER && S.paper) || (r == R_SNIP && Z.view) || (r == R_SETTINGS && panel_is_open()) || (is_swatch(r) && S.tool < ERASER && pens[S.tool].colors[r - R_C0] == pens[S.tool].color);
 }
 static int row_hoverable(int r) { return r >= 0 && r != R_GRIP && !is_sep(r) && !row_disabled(r); }
 
 // The menu's lines, top to bottom: one row across ({ row, -1 }), a pair, or one in the right column ({ -1, row }).
 static const int LINES[][2] = { { R_GRIP, -1 }, { R_MARKER, R_NIB }, { R_HL, R_ERASER }, { R_SEP1, -1 }, { R_C0, R_C1 }, { R_C2, R_C3 },
-                                { R_SEP2, -1 }, { R_UNDO, R_REDO }, { R_SEP3, -1 }, { R_PAPER, R_CLEAR }, { R_SETTINGS, R_HIDE }, { R_FILL, R_CLOSE } };
+                                { R_SEP2, -1 }, { R_UNDO, R_REDO }, { R_SEP3, -1 }, { R_PAPER, R_CLEAR }, { R_SETTINGS, R_HIDE }, { R_SNIP, R_CLOSE } };
 #define NLINES (int)(sizeof LINES / sizeof LINES[0])
 // Which column a row is in, or -1 across the bar.
 static int row_col(int r) {
@@ -850,27 +902,27 @@ static int row_col(int r) {
   return -1;
 }
 
-// Lays the lines out with Mathboard's gaps (3px, 2px between colours). The colours, the line after them and Fill
-// shapes are for pens only.
+// Lays the lines out with Mathboard's gaps (3px, 2px between colours). The colours and the line after them are
+// for pens only.
 static void layout_menu(int tool) {
   int y = INSET, prev = -1;
   for (int l = 0; l < NLINES; l++) {
     int a = -1, shown = 0;
     for (int k = 0; k < 2; k++) { // a line shows if either of its rows does
       int r = LINES[l][k];
-      if (r >= 0 && (tool != ERASER || !(is_swatch(r) || r == R_SEP2 || r == R_FILL))) { shown = 1; if (a < 0) a = r; }
+      if (r >= 0 && (tool != ERASER || !(is_swatch(r) || r == R_SEP2))) { shown = 1; if (a < 0) a = r; }
     }
     if (shown && prev >= 0) y += is_swatch(a) && is_swatch(prev) ? SWATCH_GAP : GAP;
     for (int k = 0; k < 2; k++) {
       int r = LINES[l][k];
       if (r < 0) continue;
-      M.row_h[r] = shown && (tool != ERASER || !(is_swatch(r) || r == R_SEP2 || r == R_FILL)) ? row_height(r) : 0;
+      M.row_h[r] = shown && (tool != ERASER || !(is_swatch(r) || r == R_SEP2)) ? row_height(r) : 0;
       M.row_y[r] = y;
     }
     if (shown) { y += row_height(a); prev = a; }
   }
   M.full_h = y + INSET;
-  M.short_h = M.row_y[R_HL] + TOOL_H + INSET;
+  M.short_h = M.row_y[R_ERASER] + TOOL_H + GAP + BTN + INSET; // the pens, then the last line
 }
 
 // A box w wide, centred in column c (or across the bar, c = -1).
@@ -878,11 +930,16 @@ static Rect placed(int c, int w, int y0, int h) {
   int x = c < 0 ? (BAR_W - w) / 2 : col_x(c) + (COL_W - w) / 2;
   return (Rect){ M.m + x, y0, M.m + x + w, y0 + h };
 }
-// A row's own box in the window (in the full menu), and the short menu's close button in its own buffers.
-static Rect row_rect(int r) { return placed(row_col(r), row_width(r), M.m + M.row_y[r], M.row_h[r]); }
-static Rect extras_close(void) { return placed(1, BTN, M.m + (EXTRAS_H - BTN) / 2, BTN); }
 static double bar_height(void) { return M.full_h + (M.short_h - M.full_h) * M.fold; }
-static int extras_shift(int h) { return h - INSET - EXTRAS_H; } // where the extras' buffers are placed, bar height h
+// How far up the last line is, the bar being h tall (it stays with the bottom as the menu folds).
+static int bottom_dy(int h) { return h - M.full_h; }
+// A row's own box in the window as laid out (in the full menu), and as shown with the bar h tall.
+static Rect row_rect(int r) { return placed(row_col(r), row_width(r), M.m + M.row_y[r], M.row_h[r]); }
+static Rect row_shown(int r, int h) {
+  Rect c = row_rect(r);
+  if (row_at_bottom(r)) { c.y0 += bottom_dy(h); c.y1 += bottom_dy(h); }
+  return c;
+}
 
 // Blend what's in the scratch mask, inside `r`, onto `dst` (window-sized) in a colour, and clear the mask there.
 static void fill_cov(uint32_t *dst, Rect r, uint32_t color, unsigned alpha) {
@@ -893,10 +950,19 @@ static void fill_cov(uint32_t *dst, Rect r, uint32_t color, unsigned alpha) {
   }
 }
 
+// Blend what's in mask `m` inside `r` onto `dst` (the mask's size) in a colour at `alpha`, and clear it there.
+static void cov_blend(uint32_t *dst, Cover *m, Rect r, uint32_t color, unsigned alpha) {
+  r = rect_meet(r, (Rect){ 0, 0, m->w, m->h });
+  for (int y = r.y0; y < r.y1; y++) for (int x = r.x0; x < r.x1; x++) {
+    size_t i = (size_t)y * m->w + x;
+    if (m->px[i]) { dst[i] = over(premul(color, m->px[i] * alpha / 255), dst[i]); m->px[i] = 0; }
+  }
+}
+
 // Draws row r's marks into box c: the icon into `glyph`, everything with a colour of its own into `deco`.
 static void draw_row(int r, uint32_t *deco, Cover *glyph, Rect c) {
   static const char *ICON[NROWS] = { [R_MARKER] = "pen", [R_NIB] = "pen-tool", [R_HL] = "highlighter", [R_ERASER] = "eraser",
-    [R_UNDO] = "undo-2", [R_REDO] = "redo-2", [R_PAPER] = "grip", [R_CLEAR] = "trash-2", [R_SETTINGS] = "sliders-horizontal", [R_FILL] = "paint-bucket", [R_HIDE] = "mouse-pointer-2", [R_CLOSE] = "x" };
+    [R_UNDO] = "undo-2", [R_REDO] = "redo-2", [R_PAPER] = "grip", [R_CLEAR] = "trash-2", [R_SETTINGS] = "sliders-horizontal", [R_SNIP] = "scissors", [R_HIDE] = "mouse-pointer-2", [R_CLOSE] = "x" };
   float cx = (c.x0 + c.x1) / 2.0f, cy = (c.y0 + c.y1) / 2.0f;
   if (r == R_GRIP) { // .grip: dots 7px apart, centred, cut off at the edges (radial-gradient, 1.3px solid to 1.8px)
     for (int y = c.y0; y < c.y1; y++) for (int x = c.x0; x < c.x1; x++) {
@@ -992,24 +1058,21 @@ static void mark_menu_rows(int y0, int y1) {
   if (y1 > M.band_y1) M.band_y1 = y1;
 }
 static void mark_menu_row(int r) {
-  Rect c = row_rect(r);
+  Rect c = row_shown(r, (int)lround(bar_height()));
   mark_menu_rows(c.y0, c.y1);
-  if (r == R_CLOSE) { Rect e = extras_close(); int dy = extras_shift((int)lround(bar_height())); mark_menu_rows(e.y0 + dy, e.y1 + dy); }
 }
 
 // Pre-draws the icons, when what they show has changed.
 static void render_icons(void) {
-  int key[10] = { S.tool, S.paper, S.nops - S.undone > 0, S.undone > 0, (int)pens[0].color, (int)pens[1].color, (int)pens[2].color, panel_is_open(), px(100), S.fill };
+  int key[10] = { S.tool, S.paper, S.nops - S.undone > 0, S.undone > 0, (int)pens[0].color, (int)pens[1].color, (int)pens[2].color, panel_is_open(), px(100), Z.view != NULL };
   if (!memcmp(key, M.key, sizeof key)) return;
   int relayout = key[0] != M.key[0] && (key[0] == ERASER || M.key[0] == ERASER || M.key[0] < 0);
   memcpy(M.key, key, sizeof key);
   if (relayout) { layout_menu(S.tool); render_bar(); }
   size_t n = (size_t)M.ww * M.wh;
-  memset(M.deco, 0, n * 4); memset(M.xdeco, 0, n * 4);
-  memset(M.glyph.px, 0, n); memset(M.xglyph.px, 0, n);
+  memset(M.deco, 0, n * 4);
+  memset(M.glyph.px, 0, n);
   for (int r = 0; r < NROWS; r++) if (M.row_h[r]) draw_row(r, M.deco, &M.glyph, row_rect(r));
-  // the short menu's close button, at the top of its own buffers (placed at the bar's bottom, by the highlighter)
-  draw_row(R_CLOSE, M.xdeco, &M.xglyph, extras_close());
   M.dirty = 1;
 }
 
@@ -1039,8 +1102,10 @@ static void paint_row(int r, Rect c, Rect clip, unsigned a, const uint32_t *deco
   if (rect_empty(clip)) return;
   unsigned hov = (unsigned)lround(fmin(1, fmax(0, M.hover[r])) * 255);
   if (row_disabled(r)) hov = 0;
+  int armed = r == R_CLOSE && S.close_armed > 0; // pressed once: red, waiting for the second press
   // background: --bar-on while on, the hover tint otherwise (none on the current pen: its highlight is under it)
-  if (row_on(r)) { mask_roundrect(&M.cov, c.x0, c.y0, c.x1, c.y1, CELL_RADIUS, clip); fill_cov(M.px, clip, BAR_ON, a); }
+  if (armed) { mask_roundrect(&M.cov, c.x0, c.y0, c.x1, c.y1, CELL_RADIUS, clip); fill_cov(M.px, clip, 0xd1361d, a); }
+  else if (row_on(r)) { mask_roundrect(&M.cov, c.x0, c.y0, c.x1, c.y1, CELL_RADIUS, clip); fill_cov(M.px, clip, BAR_ON, a); }
   else if (hov && !row_selected(r)) { mask_roundrect(&M.cov, c.x0, c.y0, c.x1, c.y1, CELL_RADIUS, clip); fill_cov(M.px, clip, 0, HOVER_A * hov / 255 * a / 255); }
   // the icon: --bar-icon, or --bar-fg when hovered, on or the current pen (as long as the full menu shows); --bar-faint when disabled
   unsigned lit = row_on(r) ? 255 : hov;
@@ -1053,7 +1118,7 @@ static void paint_row(int r, Rect c, Rect clip, unsigned a, const uint32_t *deco
     for (int x = clip.x0; x < clip.x1; x++) {
       if (s[x]) d[x] = over(a == 255 ? s[x] : scale(s[x], a), d[x]);
       if (g[x]) {
-        uint32_t ic = mix(premul(0, g[x] * base / 255), premul(BAR_FG, g[x]), lit);
+        uint32_t ic = armed ? premul(0xffffff, g[x]) : mix(premul(0, g[x] * base / 255), premul(BAR_FG, g[x]), lit);
         d[x] = over(a == 255 ? ic : scale(ic, a), d[x]);
       }
     }
@@ -1072,7 +1137,7 @@ static void paint_menu(void) {
   Rect band = { 0, y0, M.ww, y1 };
   int tail = RADIUS + 2 * M.m + px(4); // the rounded bottom (and its shadow), moved up as the bar shortens
   if (tail > H) tail = H;
-  unsigned rows = (unsigned)lround(M.rows_a * 255), extras = (unsigned)lround(M.extras_a * 255);
+  unsigned rows = (unsigned)lround(M.rows_a * 255);
   for (int y = y0; y < y1; y++) {
     uint32_t *d = M.px + (size_t)y * M.ww;
     if (y >= H) { memset(d, 0, (size_t)M.ww * 4); continue; }
@@ -1081,6 +1146,9 @@ static void paint_menu(void) {
   }
   Rect bar = { M.m, M.m, M.m + BAR_W, M.m + h - INSET }; // what rows can show in: the bar, less its bottom padding
   bar = rect_meet(bar, band);
+  int dy = bottom_dy(h);
+  // the rows between the pens and the last line fold away under it as it rises
+  Rect mid = rect_meet(bar, (Rect){ M.m, M.m, M.m + BAR_W, M.m + M.row_y[R_SNIP] + dy });
   // the current pen's highlight, sliding between pens (.tool-glide); not in the short menu
   if (S.tool <= ERASER && rows) {
     float x0 = (float)(M.m + M.sel_x), y0 = (float)(M.m + M.sel_y);
@@ -1091,13 +1159,9 @@ static void paint_menu(void) {
   for (int r = 0; r < NROWS; r++) {
     if (!M.row_h[r]) continue;
     unsigned a = row_in_short(r) ? 255 : rows;
-    if (a) paint_row(r, row_rect(r), bar, a, M.deco, &M.glyph, 0);
-  }
-  if (extras) { // the short menu's close button, at the bottom of the bar
-    int dy = extras_shift(h);
-    Rect clip = rect_meet((Rect){ M.m, M.m, M.m + BAR_W, M.m + h }, band), close = extras_close();
-    close.y0 += dy; close.y1 += dy;
-    paint_row(R_CLOSE, close, clip, extras, M.xdeco, &M.xglyph, dy);
+    if (!a) continue;
+    if (row_at_bottom(r)) paint_row(r, row_shown(r, h), bar, a, M.deco, &M.glyph, dy);
+    else paint_row(r, row_rect(r), row_in_short(r) ? bar : mid, a, M.deco, &M.glyph, 0);
   }
   if (h != M.shown_h) { set_menu_shape(h); M.shown_h = h; }
   XPutImage(S.dpy, M.win, S.gc, M.img, 0, y0, 0, y0, M.ww, y1 - y0);
@@ -1110,18 +1174,45 @@ static int menu_row_at(double x, double y) {
   int folded = !S.drawing && M.fold >= 0.5;
   for (int r = 0; r < NROWS; r++) {
     if (!M.row_h[r] || (folded && !row_in_short(r))) continue;
-    Rect c = row_rect(r);
+    Rect c = row_shown(r, h);
     if (x >= c.x0 && x < c.x1 && y >= c.y0 && y < c.y1) return r;
-  }
-  if (folded) {
-    Rect c = extras_close();
-    int dy = extras_shift(h);
-    if (x >= c.x0 && x < c.x1 && y >= c.y0 + dy && y < c.y1 + dy) return R_CLOSE;
   }
   return -1;
 }
 
 // The pointer moved over the menu (or left it: r = -1): light up the button under it.
+// ---- Tooltips: a button's name beside the menu, once the pointer rests on it ----
+
+#define TIP_DELAY 500 // ms resting on a button before its name shows
+static struct {
+  Window win; XImage *img; uint32_t *px; int ww, wh;
+  int row, shown;  // the button it's for (-1: none), and whether it's up
+  double due;      // when it's to show
+} B = { .row = -1 };
+
+// What each button is called, as { English, Turkish }, with its key.
+static const char *row_name(int r) {
+  static const char *N[NROWS][2] = {
+    // no keys named: the classrooms it's for have no keyboard (the keys still work where there is one)
+    [R_MARKER] = { "Marker", "Kalem" }, [R_NIB] = { "Calligraphy nib", "Hat kalemi" },
+    [R_HL] = { "Highlighter", "Fosforlu kalem" }, [R_ERASER] = { "Eraser", "Silgi" },
+    [R_UNDO] = { "Undo", "Geri al" }, [R_REDO] = { "Redo", "Yinele" },
+    [R_PAPER] = { "White page with dots", "Noktalı beyaz sayfa" }, [R_CLEAR] = { "Clear the drawing (Undo brings it back)", "Çizimi temizle (Geri al geri getirir)" },
+    [R_SETTINGS] = { "Pen settings", "Kalem ayarları" }, [R_HIDE] = { "Stop drawing, to use your apps", "Çizimi durdur, uygulamaları kullan" },
+    [R_SNIP] = { "Snip: copy a part of the screen", "Ekran alıntısı: ekranın bir parçasını kopyala" },
+    [R_CLOSE] = { "Close Mathboard", "Mathboard'u kapat" },
+  };
+  if (r == R_SNIP && Z.view) return L("Back to the screen", "Ekrana dön"); // the snip is shown enlarged
+  return r >= 0 && r < NROWS && N[r][0] ? N[r][TR] : NULL;
+}
+
+static void tip_hide(void) {
+  if (B.shown) XUnmapWindow(S.dpy, B.win);
+  B.shown = 0;
+}
+
+static void arm_close(int on);
+
 static void set_hover(int r) {
   if (!row_hoverable(r)) r = -1;
   if (r == M.hovered) return;
@@ -1129,6 +1220,10 @@ static void set_hover(int r) {
   M.hovered = r;
   if (old >= 0) animate(&M.hover[old], 0, is_swatch(old) ? 150 : 120, 0, is_swatch(old) ? EASE_OUT_CSS : EASE_CSS, NULL);
   if (r >= 0) animate(&M.hover[r], 1, is_swatch(r) ? 150 : 120, 0, is_swatch(r) ? EASE_OUT_CSS : EASE_CSS, NULL);
+  if (S.close_armed) return; // its warning stays put
+  tip_hide();
+  B.row = r >= 0 && row_name(r) ? r : -1; // its name shows once the pointer has rested on it
+  B.due = now_ms() + TIP_DELAY;
 }
 
 static void config_path(char *out, size_t n, const char *file) {
@@ -1264,6 +1359,9 @@ static void load_menu(void) {
   place_menu(x, y, NULL, NULL);
 }
 
+static int ui_chosen; // the menu size was set (and saved); else it follows the desktop's scale
+static int first_run; // no settings saved yet: the first time it runs here
+
 // Settings kept between runs, as Mathboard keeps them in its prefs: the tool, each pen's colour, thickness,
 // stabiliser, nib angle and ends, the paper, the eraser, and the menu's size.
 #define SAVED_SETTINGS "settings"
@@ -1317,7 +1415,7 @@ static void load_settings(void) {
   char path[600], line[128];
   config_path(path, sizeof path, SAVED_SETTINGS);
   FILE *f = fopen(path, "r");
-  if (!f) return;
+  if (!f) { first_run = 1; return; }
   while (fgets(line, sizeof line, f)) {
     char *v = strchr(line, '=');
     if (!v) continue;
@@ -1332,7 +1430,7 @@ static void load_settings(void) {
     else if (!strcmp(line, "marker-sharp-ends")) {
       if (!strcmp(v, "0")) pens[MARKER].look.taperStart = pens[MARKER].look.taperEnd = 0;
     } else if (!strcmp(line, "eraser-size")) { double d; if (parse_number(v, 2, 600, &d)) S.eraser_r = d / 2; } // Mathboard's range
-    else if (!strcmp(line, "menu-size")) { double d; if (parse_number(v, 100, 200, &d)) UI = d / 100; }
+    else if (!strcmp(line, "menu-size")) { double d; if (parse_number(v, 100, 200, &d)) { UI = d / 100; ui_chosen = 1; } }
     else for (int i = 0; i < 3; i++) {
       char key[40];
       uint32_t c;
@@ -1355,6 +1453,7 @@ static void load_settings(void) {
 static void show_board(void);
 static void set_states(void);
 static void resize_to(int w, int h);
+static void zoom_render(void);
 static void set_board_opacity(void);
 static void move_board_to(int i) {
   Mon *m = &mons[i];
@@ -1444,24 +1543,51 @@ static void set_states(void) {
   }
 }
 
+// A colour channel of an image's pixel, 0-255, by its mask.
+static uint32_t channel(unsigned long p, unsigned long mask) {
+  if (!mask) return 0;
+  int shift = 0;
+  while (!(mask >> shift & 1)) shift++;
+  unsigned long v = (p & mask) >> shift, max = mask >> shift;
+  return (uint32_t)((v * 255 + max / 2) / max);
+}
+
+// The screen's pixels in a rectangle, at full resolution, as 0xffRRGGBB w apart; 0 if it can't be read.
+static int read_screen(uint32_t *dst, int x, int y, int w, int h) {
+  XImage *im = XGetImage(S.dpy, S.root, x, y, w, h, AllPlanes, ZPixmap);
+  if (!im) return 0;
+  const uint16_t one = 1;
+  int native = im->bits_per_pixel == 32 && im->red_mask == 0xff0000 && im->green_mask == 0xff00 && im->blue_mask == 0xff &&
+               im->byte_order == (*(const uint8_t *)&one ? LSBFirst : MSBFirst); // the usual case: copy rows straight
+  for (int yy = 0; yy < h; yy++) {
+    uint32_t *d = dst + (size_t)yy * w;
+    if (native) {
+      const uint32_t *s = (const uint32_t *)(im->data + (size_t)yy * im->bytes_per_line);
+      for (int xx = 0; xx < w; xx++) d[xx] = 0xff000000u | s[xx];
+    } else {
+      for (int xx = 0; xx < w; xx++) {
+        unsigned long p = XGetPixel(im, xx, yy);
+        d[xx] = 0xff000000u | channel(p, im->red_mask) << 16 | channel(p, im->green_mask) << 8 | channel(p, im->blue_mask);
+      }
+    }
+  }
+  XDestroyImage(im);
+  return 1;
+}
+
 static void grab_backdrop(void) {
   // Without a compositor the board can't be see-through, so it shows a picture of the screen instead.
   if (S.compositor) return;
-  XImage *im = XGetImage(S.dpy, S.root, S.win_x, S.win_y, S.W, S.H, AllPlanes, ZPixmap);
-  if (!im) { // some servers won't show the screen (XWayland): draw on a blank page instead of black
+  if (!read_screen(S.bg, S.win_x, S.win_y, S.W, S.H)) { // some servers won't show the screen (XWayland): draw on a blank page instead of black
     for (size_t i = 0; i < (size_t)S.W * S.H; i++) S.bg[i] = 0xff000000u | PAPER;
     S.backdrop_failed = 1;
-    return;
   }
-  for (int y = 0; y < S.H; y++) for (int x = 0; x < S.W; x++) S.bg[(size_t)y * S.W + x] = 0xff000000u | (XGetPixel(im, x, y) & 0xffffff);
-  XDestroyImage(im);
 }
 
 static void hide_board(void) {
-  if (S.drawing) return; // turned back on meanwhile
+  if (S.drawing || S.snip.on) return; // turned back on meanwhile, or showing a snip
   if (S.mapped || !S.unmap_expected) { S.unmap_expected = 1; XUnmapWindow(S.dpy, S.win); }
   XSetInputFocus(S.dpy, PointerRoot, RevertToPointerRoot, CurrentTime); // typing goes to the apps again
-  animate(&M.extras_a, 1, 160, 0, EASE_OUT, NULL);
 }
 
 static void show_board(void) {
@@ -1478,18 +1604,22 @@ static void show_board(void) {
   mark(full_rect());
 }
 
+static void snip_end(void);
+static void zoom_close(void);
+
 // Stopping drawing folds the menu to its pens while the ink fades, then hides the board; starting
 // again unfolds it while the ink fades back in (Mathboard's foldScreen and unfoldScreen).
 static void set_drawing(int on) {
+  if (S.snip.on) snip_end();
   if (on == S.drawing) return;
+  arm_close(0); tip_hide(); B.row = -1;
   settle();
   set_hover(-1); // the rows change under the pointer
-  if (!on) panel_close();
+  if (!on) { panel_close(); zoom_close(); } // the enlarged snip goes with the board
   S.drawing = on;
   if (on) {
     if (!S.mapped) show_board();
     else XSetInputFocus(S.dpy, S.win, RevertToParent, CurrentTime);
-    stop_anim(&M.extras_a); M.extras_a = 0;
     animate(&S.board_opacity, 1, 220, 0, EASE_OUT, NULL);
     animate(&M.fold, 0, 280, 0, EASE_OUT, NULL);
     animate(&M.rows_a, 1, 200, 60, EASE_OUT, NULL);
@@ -1542,7 +1672,9 @@ static void clear_all(void) {
 }
 
 // Fill shapes (S): closed snapped shapes are filled at FILL_ALPHA of their colour from now on.
-static void set_fill(int on) { S.fill = on; render_icons(); save_settings(); }
+static void set_fill(int on) { S.fill = on; P.dirty = 1; save_settings(); }
+
+static void snip_start(void);
 
 static void press_row(int r) {
   if (r >= R_MARKER && r <= R_ERASER) pick_tool(r - R_MARKER);
@@ -1552,14 +1684,16 @@ static void press_row(int r) {
   else if (r == R_PAPER) { S.paper = !S.paper; render_icons(); mark(full_rect()); save_settings(); }
   else if (r == R_CLEAR) clear_all();
   else if (r == R_SETTINGS) panel_toggle(S.tool, R_SETTINGS);
-  else if (r == R_FILL) set_fill(!S.fill);
+  else if (r == R_SNIP) { if (Z.view) zoom_close(); else snip_start(); } // lit while a snip is shown: back
   else if (r == R_HIDE) set_drawing(0);
-  else if (r == R_CLOSE) S.running = 0;
+  else if (r == R_CLOSE) { if (S.close_armed) S.running = 0; else arm_close(1); }
 }
 
 static void menu_press(double wx, double wy, double rx, double ry, double t, int touch, long id, int button) {
   settle();
   int r = menu_row_at(wx, wy);
+  if (r != R_CLOSE) arm_close(0); // anything else: Close isn't waiting any more
+  tip_hide(); B.row = -1;          // and a name that showed goes until the pointer rests on a button again
   if (r < 0) return;
   int full = S.drawing && M.fold < 0.5;
   if (is_pen(r) && full && (button == 3 || (button == 1 && r - R_MARKER == S.tool))) {
@@ -1599,6 +1733,785 @@ static void menu_release(double t) {
   }
 }
 
+// ---- Tooltips: their window; Close asking for a second press ----
+
+// A small window of our own above everything (tooltips and messages), taking no keyboard.
+static Window make_popup(const char *name) {
+  XSetWindowAttributes wa = { 0 };
+  wa.colormap = S.cmap; wa.border_pixel = 0; wa.background_pixel = 0; wa.override_redirect = True;
+  wa.event_mask = ExposureMask | VisibilityChangeMask;
+  Window w = XCreateWindow(S.dpy, S.root, 0, 0, 1, 1, 0, S.depth, InputOutput, S.visual,
+                           CWColormap | CWBorderPixel | CWBackPixel | CWOverrideRedirect | CWEventMask, &wa);
+  XStoreName(S.dpy, w, name);
+  XDefineCursor(S.dpy, w, XCreateFontCursor(S.dpy, XC_left_ptr));
+  XRectangle none = { 0, 0, 0, 0 }; // clicks go through it
+  XShapeCombineRectangles(S.dpy, w, ShapeInput, 0, 0, &none, 0, ShapeSet, Unsorted);
+  return w;
+}
+
+// Shows `text` beside menu row r: to the menu's right if there's room on its monitor, else to its left. `warn`: red.
+static void tip_show(int r, const char *text, int warn) {
+  if (!text || !M.row_h[r]) return;
+  float k = (float)UI, fs = 13 * k, padx = 10 * k;
+  float tw = text_draw(NULL, text, 0, 0, 0, fs, warn, (Rect){ 0 });
+  if (tw <= 0) return; // no font
+  int w = (int)ceilf(tw + 2 * padx), h = px(28);
+  if (!B.win) B.win = make_popup("Mathboard Overlay tooltip");
+  if (w != B.ww || h != B.wh) {
+    if (B.img) { B.img->data = NULL; XDestroyImage(B.img); }
+    free(B.px);
+    B.ww = w; B.wh = h;
+    B.px = xalloc((size_t)w * h * 4);
+    B.img = XCreateImage(S.dpy, S.visual, S.depth, ZPixmap, 0, (char *)B.px, w, h, 32, 0);
+  }
+  memset(B.px, 0, (size_t)w * h * 4);
+  Cover c = { xalloc((size_t)w * h), w, h };
+  Rect all = { 0, 0, w, h };
+  mask_roundrect(&c, 0, 0, (float)w, (float)h, 7 * k, all); cov_blend(B.px, &c, all, warn ? 0xd1361d : 0x1f2328, warn ? 255 : 240);
+  text_draw(&c, text, padx, 0, (float)h, fs, warn, all); cov_blend(B.px, &c, all, 0xffffff, 255);
+  free(c.px);
+  if (!S.argb) { XRectangle rect = { 0, 0, (unsigned short)w, (unsigned short)h }; XShapeCombineRectangles(S.dpy, B.win, ShapeBounding, 0, 0, &rect, 1, ShapeSet, Unsorted); }
+  Rect row = row_shown(r, (int)lround(bar_height()));
+  Mon *mon = &mons[monitor_at(M.x + BAR_W / 2, M.y + INSET)];
+  int x = M.x + BAR_W + px(8), y = M.y - M.m + (row.y0 + row.y1) / 2 - h / 2;
+  if (x + w > mon->x + mon->w) x = M.x - px(8) - w;
+  XMoveResizeWindow(S.dpy, B.win, x, y, w, h);
+  XMapRaised(S.dpy, B.win);
+  XPutImage(S.dpy, B.win, S.gc, B.img, 0, 0, 0, 0, w, h);
+  B.shown = 1; B.row = r;
+}
+
+// Close was pressed once: it goes red and says to press again; a second press within 3 s closes.
+static void arm_close(int on) {
+  if (!on == !S.close_armed) return;
+  S.close_armed = on ? now_ms() + 3000 : 0;
+  mark_menu_row(R_CLOSE);
+  if (on) tip_show(R_CLOSE, L("Click again to close", "Kapatmak için tekrar tıklayın"), 1);
+  else if (B.row == R_CLOSE) { tip_hide(); B.row = -1; }
+}
+
+// ---- Toasts: a short message at the bottom of the board's screen, with a button ----
+
+static struct {
+  Window win; XImage *img; uint32_t *px; Cover cov; int ww, wh, x, y; // x, y: where it is on the screen
+  int open; double shown, until; // shown: animated 0 .. 1
+  Rect button; char folder[800];  // the button opens this folder
+} T;
+
+static void toast_opacity(void) {
+  if (!S.compositor || !T.win) return;
+  unsigned long v = (unsigned long)(fmax(0, fmin(1, T.shown)) * 0xffffffffu);
+  XChangeProperty(S.dpy, T.win, S.a_opacity, XA_CARDINAL, 32, PropModeReplace, (unsigned char *)&v, 1);
+}
+static void toast_hidden(void) { if (!T.open && T.win) XUnmapWindow(S.dpy, T.win); }
+static void toast_hide(void) {
+  if (!T.open) return;
+  T.open = 0;
+  if (S.compositor) animate(&T.shown, 0, 160, 0, EASE_IN_CSS, toast_hidden);
+  else toast_hidden();
+}
+static void toast_hide_now(void) { T.open = 0; stop_anim(&T.shown); T.shown = 0; toast_hidden(); }
+
+static void select_input(Window w);
+
+// Shows `title` (and `sub` under it, if any) at the bottom of the board's screen, with a tick (kind 1: done), a
+// cross (0: a problem) or a pointer (2: a hint); with `folder`, an "Open folder" button opens it. It goes by
+// itself after a few seconds, or when clicked.
+static void toast_show(int kind, const char *title, const char *sub, const char *folder) {
+  float k = (float)UI, pad = 16 * k, icon = 28 * k, gap = 12 * k, lh1 = 21 * k, lh2 = 19 * k;
+  const char *btn = folder ? L("Open folder", "Klasörü aç") : NULL;
+  float w1 = text_draw(NULL, title, 0, 0, 0, 15 * k, 1, (Rect){ 0 }), w2 = sub ? text_draw(NULL, sub, 0, 0, 0, 13.5f * k, 0, (Rect){ 0 }) : 0;
+  float wb = btn ? text_draw(NULL, btn, 0, 0, 0, 14 * k, 1, (Rect){ 0 }) + 28 * k : 0;
+  int w = (int)ceilf(pad + icon + gap + fmaxf(w1, w2) + (btn ? 1.5f * gap + wb : 0) + pad);
+  int h = (int)ceilf(14 * k + lh1 + (sub ? 2 * k + lh2 : 0) + 14 * k);
+  if (!T.win) {
+    XSetWindowAttributes wa = { 0 };
+    wa.colormap = S.cmap; wa.border_pixel = 0; wa.background_pixel = 0; wa.override_redirect = True;
+    wa.event_mask = ExposureMask | VisibilityChangeMask;
+    T.win = XCreateWindow(S.dpy, S.root, 0, 0, 1, 1, 0, S.depth, InputOutput, S.visual,
+                          CWColormap | CWBorderPixel | CWBackPixel | CWOverrideRedirect | CWEventMask, &wa);
+    XStoreName(S.dpy, T.win, "Mathboard Overlay message");
+    XDefineCursor(S.dpy, T.win, XCreateFontCursor(S.dpy, XC_left_ptr));
+    select_input(T.win);
+  }
+  if (w != T.ww || h != T.wh) {
+    if (T.img) { T.img->data = NULL; XDestroyImage(T.img); }
+    free(T.px); free(T.cov.px);
+    T.ww = w; T.wh = h;
+    T.px = xalloc((size_t)w * h * 4); T.cov = (Cover){ xalloc((size_t)w * h), w, h };
+    T.img = XCreateImage(S.dpy, S.visual, S.depth, ZPixmap, 0, (char *)T.px, w, h, 32, 0);
+  }
+  Rect all = { 0, 0, w, h };
+  memset(T.px, 0, (size_t)w * h * 4);
+  mask_roundrect(&T.cov, 0, 0, (float)w, (float)h, 12 * k, all); cov_blend(T.px, &T.cov, all, 0x24262b, 246);
+  float cy = h / 2.0f, ix = pad + icon / 2;
+  mask_disc(&T.cov, ix, cy, icon / 2, all); cov_blend(T.px, &T.cov, all, kind == 1 ? 0x2a9d4b : kind == 2 ? 0x1d5fd1 : 0xd1361d, 255);
+  icon_stroke(&T.cov, kind == 1 ? "check" : kind == 2 ? "mouse-pointer-2" : "x", ix - 9 * k, cy - 9 * k, 18 * k, kind == 2 ? 2.2f : 3, all);
+  cov_blend(T.px, &T.cov, all, 0xffffff, 255);
+  float tx = pad + icon + gap, ty = 14 * k;
+  text_draw(&T.cov, title, tx, ty, lh1, 15 * k, 1, all); cov_blend(T.px, &T.cov, all, 0xffffff, 255);
+  if (sub) { text_draw(&T.cov, sub, tx, ty + lh1 + 2 * k, lh2, 13.5f * k, 0, all); cov_blend(T.px, &T.cov, all, 0xc9ccd2, 255); }
+  T.button = (Rect){ 0, 0, 0, 0 };
+  T.folder[0] = 0;
+  if (btn) {
+    float bx = w - pad - wb, bh = 34 * k, by = (h - bh) / 2;
+    T.button = (Rect){ (int)bx, (int)by, (int)ceilf(bx + wb), (int)ceilf(by + bh) };
+    mask_roundrect(&T.cov, bx, by, bx + wb, by + bh, 8 * k, all); cov_blend(T.px, &T.cov, all, 0xffffff, 40);
+    text_draw(&T.cov, btn, bx + 14 * k, by, bh, 14 * k, 1, all); cov_blend(T.px, &T.cov, all, 0xffffff, 255);
+    snprintf(T.folder, sizeof T.folder, "%s", folder);
+  }
+  if (!S.argb) { // without a compositor the window is cut to the rounded card
+    XRectangle rs[4] = { { (short)(6 * k), 0, (unsigned short)(w - 12 * k), (unsigned short)h }, { 0, (short)(6 * k), (unsigned short)w, (unsigned short)(h - 12 * k) },
+                         { (short)(2 * k), (short)(2 * k), (unsigned short)(w - 4 * k), (unsigned short)(h - 4 * k) } };
+    XShapeCombineRectangles(S.dpy, T.win, ShapeBounding, 0, 0, rs, 3, ShapeSet, Unsorted);
+  }
+  Mon *mon = &mons[board_monitor()];
+  T.x = mon->x + (mon->w - w) / 2; T.y = mon->y + mon->h - h - px(40);
+  XMoveResizeWindow(S.dpy, T.win, T.x, T.y, w, h);
+  if (!T.open) { T.shown = S.compositor ? 0 : 1; stop_anim(&T.shown); toast_opacity(); }
+  T.open = 1;
+  XMapRaised(S.dpy, T.win);
+  XPutImage(S.dpy, T.win, S.gc, T.img, 0, 0, 0, 0, w, h);
+  if (S.compositor) animate(&T.shown, 1, 180, 0, EASE_OUT, NULL);
+  T.until = now_ms() + (kind == 2 ? 12000 : folder ? 7000 : 5000);
+}
+
+static void toast_paint(void) { if (T.open && T.img) XPutImage(S.dpy, T.win, S.gc, T.img, 0, 0, 0, 0, T.ww, T.wh); }
+
+// Opens a folder in the file manager, without waiting for it.
+static void open_folder(const char *dir) {
+  pid_t pid = fork();
+  if (pid == 0) {
+    if (fork() == 0) {
+      setsid();
+      int fd = open("/dev/null", O_RDWR);
+      if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); }
+      execlp("xdg-open", "xdg-open", dir, (char *)NULL);
+      _exit(127);
+    }
+    _exit(0);
+  }
+  if (pid > 0) waitpid(pid, NULL, 0);
+}
+
+static void set_drawing(int on);
+static void toast_press(double x, double y) {
+  if (x >= T.button.x0 && x < T.button.x1 && y >= T.button.y0 && y < T.button.y1 && T.folder[0]) {
+    if (S.drawing) set_drawing(0); // the board would cover the folder and take its clicks
+    open_folder(T.folder);
+  }
+  toast_hide();
+}
+
+// ---- The clipboard: a snip is put on it as a PNG ----
+
+// The biggest picture that can be handed over in one go (a property set in one request).
+static size_t clip_max(void) {
+  long m = XExtendedMaxRequestSize(S.dpy);
+  if (!m) m = XMaxRequestSize(S.dpy);
+  return (size_t)m * 4 - 4096;
+}
+
+static Bool is_stamp(Display *d, XEvent *e, XPointer arg) {
+  (void)d;
+  return e->type == PropertyNotify && e->xproperty.window == S.win && e->xproperty.atom == *(Atom *)arg;
+}
+// The X server's time now: from the PropertyNotify of an empty change to one of our properties. (The clipboard
+// can't be taken with a time older than its last owner's; on Wayland that may be newer than our last click.)
+static Time server_time(void) {
+  Atom a = XInternAtom(S.dpy, "_MATHBOARD_TIME", False);
+  XChangeProperty(S.dpy, S.win, a, XA_STRING, 8, PropModeAppend, (unsigned char *)"", 0);
+  XEvent ev;
+  XIfEvent(S.dpy, &ev, is_stamp, (XPointer)&a);
+  return ev.xproperty.time;
+}
+
+// Takes the clipboard for `png` (which it keeps): 1 if it did, 0 if it couldn't, -1 if `png` is too big for it.
+static int clipboard_take(uint8_t *png, size_t n) {
+  free(S.clip.data); S.clip.data = NULL; S.clip.n = 0;
+  if (n > clip_max()) { free(png); return -1; }
+  S.clip.data = png; S.clip.n = n;
+  S.clip.time = server_time();
+  XSetSelectionOwner(S.dpy, S.a_clipboard, S.win, S.clip.time);
+  return XGetSelectionOwner(S.dpy, S.a_clipboard) == S.win;
+}
+
+static Atom a_multiple, a_atom_pair;
+// Puts what's on the clipboard as `target` into `prop` on window w; 0 if it has no such thing.
+static int clip_convert(Window w, Atom target, Atom prop) {
+  if (target == S.a_targets) {
+    Atom t[] = { S.a_targets, S.a_timestamp, a_multiple, S.a_png };
+    XChangeProperty(S.dpy, w, prop, XA_ATOM, 32, PropModeReplace, (unsigned char *)t, 4);
+  } else if (target == S.a_timestamp) {
+    long t = (long)S.clip.time;
+    XChangeProperty(S.dpy, w, prop, XA_INTEGER, 32, PropModeReplace, (unsigned char *)&t, 1);
+  } else if (target == S.a_png) {
+    XChangeProperty(S.dpy, w, prop, S.a_png, 8, PropModeReplace, S.clip.data, (int)S.clip.n);
+  } else return 0;
+  return 1;
+}
+
+// Another program asks for what's on the clipboard (ICCCM: TARGETS, TIMESTAMP, MULTIPLE and image/png).
+static void clipboard_request(XSelectionRequestEvent *rq) {
+  XSelectionEvent re = { .type = SelectionNotify, .display = S.dpy, .requestor = rq->requestor, .selection = rq->selection,
+                         .target = rq->target, .property = None, .time = rq->time };
+  Atom prop = rq->property != None ? rq->property : rq->target; // old programs name no property
+  if (rq->selection == S.a_clipboard && rq->owner == S.win && S.clip.data) {
+    if (rq->target == a_multiple && rq->property != None) { // several at once: pairs of target and property
+      unsigned long n = 0;
+      long *pairs = get_longs(rq->requestor, rq->property, AnyPropertyType, &n);
+      if (pairs) {
+        for (unsigned long i = 0; i + 1 < n; i += 2) if (!clip_convert(rq->requestor, (Atom)pairs[i], (Atom)pairs[i + 1])) pairs[i + 1] = None;
+        XChangeProperty(S.dpy, rq->requestor, rq->property, a_atom_pair, 32, PropModeReplace, (unsigned char *)pairs, (int)n);
+        XFree(pairs);
+        re.property = rq->property;
+      }
+    } else if (clip_convert(rq->requestor, rq->target, prop)) re.property = prop;
+  }
+  XSendEvent(S.dpy, rq->requestor, False, NoEventMask, (XEvent *)&re);
+  XFlush(S.dpy);
+}
+
+// On closing, hands the snip to the clipboard manager if there is one, so it can still be pasted afterwards.
+static void clipboard_handoff(void) {
+  if (!S.clip.data || XGetSelectionOwner(S.dpy, S.a_clipboard) != S.win || XGetSelectionOwner(S.dpy, S.a_clip_manager) == None) return;
+  Atom prop = XInternAtom(S.dpy, "_MATHBOARD_SAVE", False), t[] = { S.a_png };
+  XChangeProperty(S.dpy, S.win, prop, XA_ATOM, 32, PropModeReplace, (unsigned char *)t, 1);
+  XConvertSelection(S.dpy, S.a_clip_manager, S.a_save_targets, prop, S.win, S.clip.time);
+  XFlush(S.dpy);
+  for (double until = now_ms() + 1500; now_ms() < until;) {
+    while (XPending(S.dpy)) {
+      XEvent ev;
+      XNextEvent(S.dpy, &ev);
+      if (ev.type == SelectionNotify && ev.xselection.selection == S.a_clip_manager) return;
+      if (ev.type == SelectionRequest) clipboard_request(&ev.xselectionrequest);
+    }
+    struct pollfd p = { ConnectionNumber(S.dpy), POLLIN, 0 };
+    poll(&p, 1, 20);
+  }
+}
+
+// ---- Snip: a part of the screen, kept as a picture ----
+//
+// Snip (the scissors) takes a still picture of the board's screen as it's shown, ink and all, less the menu, at
+// the screen's full resolution. The board shows it dimmed; dragging over a part chooses it (a click takes all of
+// it). That part is saved as a PNG in Pictures/Mathboard and put on the clipboard, and a message says so. It works
+// with drawing off as well: then it's a picture of the apps.
+
+static void handle_event(XEvent *ev);
+static void pump(void);
+
+// Puts what changed on the board on screen now, and waits until the X server has it.
+static void present_now(void) {
+  while (S.shm_busy) { XEvent ev; XNextEvent(S.dpy, &ev); handle_event(&ev); }
+  present();
+  XSync(S.dpy, False);
+  while (S.shm_busy) { XEvent ev; XNextEvent(S.dpy, &ev); handle_event(&ev); }
+}
+
+// The hint at the top of the screen, drawn once into its own pixels.
+static void snip_make_hint(void) {
+  float k = (float)UI, fs = 17 * k, lh = 24 * k, pad = 20 * k, icon = 22 * k, gap = 10 * k;
+  const char *what = L("Drag over the part you want, or tap to take the whole screen", "İstediğiniz yeri sürükleyerek seçin ya da tüm ekran için dokunun");
+  const char *esc = L("Cancel", "Vazgeç"); // a button: there may be no keyboard for Esc
+  float w1 = text_draw(NULL, what, 0, 0, 0, fs, 1, (Rect){ 0 }), w2 = text_draw(NULL, esc, 0, 0, 0, fs, 1, (Rect){ 0 });
+  float inset = 6 * k, bpad = 16 * k, bicon = 16 * k, bw = bpad + bicon + gap * 0.8f + w2 + bpad;
+  int w = (int)ceilf(pad + icon + gap + w1 + 2 * gap + bw + inset), h = (int)ceilf(lh + 28 * k);
+  if (w > S.W) w = S.W;
+  uint32_t *buf = xalloc((size_t)w * h * 4);
+  Cover c = { xalloc((size_t)w * h), w, h };
+  Rect all = { 0, 0, w, h };
+  mask_roundrect(&c, 0, 0, (float)w, (float)h, h / 2.0f, all); cov_blend(buf, &c, all, 0x1f2328, 235);
+  icon_stroke(&c, "scissors", pad, (h - icon) / 2, icon, 2, all); cov_blend(buf, &c, all, 0xffffff, 255);
+  float x = pad + icon + gap;
+  text_draw(&c, what, x, (h - lh) / 2, lh, fs, 1, all); cov_blend(buf, &c, all, 0xffffff, 255);
+  // the Cancel button, a lighter pill at the end
+  float bx = w - inset - bw, by = inset, bh = h - 2 * inset;
+  mask_roundrect(&c, bx, by, bx + bw, by + bh, bh / 2, all); cov_blend(buf, &c, all, 0xffffff, 70);
+  icon_stroke(&c, "x", bx + bpad, (h - bicon) / 2, bicon, 2.2f, all); cov_blend(buf, &c, all, 0xffffff, 255);
+  text_draw(&c, esc, bx + bpad + bicon + gap * 0.8f, (h - lh) / 2, lh, fs, 1, all); cov_blend(buf, &c, all, 0xffffff, 255);
+  free(c.px);
+  free(S.snip.hint);
+  S.snip.hint = buf; S.snip.hint_w = w; S.snip.hint_h = h;
+  int x0 = (S.W - w) / 2, y0 = px(28);
+  S.snip.hint_box = (Rect){ x0, y0, x0 + w, y0 + h };
+  S.snip.cancel_box = (Rect){ x0 + (int)bx, y0, x0 + w, y0 + h }; // the whole height: easy to hit with a finger
+}
+
+// The board while snipping: the still picture, dimmed except the part chosen, which has a border; the hint until
+// a part is being chosen; once taken, the part flashes white and fades back.
+static void composite_snip(Rect r) {
+  Rect sel = S.snip.sel;
+  int choosing = S.snip.on == 1, have = !rect_empty(sel);
+  unsigned flash = S.snip.on == 2 ? (unsigned)lround(fmax(0, fmin(1, S.snip.flash)) * 190) : 0;
+  for (int y = r.y0; y < r.y1; y++) {
+    uint32_t *out = S.fb + (size_t)y * S.W;
+    const uint32_t *in = S.snip.shot + (size_t)y * S.W;
+    int row_in = have && y >= sel.y0 && y < sel.y1;
+    for (int x = r.x0; x < r.x1; x++) {
+      uint32_t o = in[x];
+      int inside = row_in && x >= sel.x0 && x < sel.x1;
+      if (choosing && !inside) o = 0xff000000u | scale(o, 140);
+      else if (flash && inside) o = over(premul(0xffffff, flash), o);
+      out[x] = o;
+    }
+  }
+  if (choosing && have) { // 2px of white just outside the part, then a faint dark line, so it shows on anything
+    Rect ring = rect_meet((Rect){ sel.x0 - 3, sel.y0 - 3, sel.x1 + 3, sel.y1 + 3 }, r);
+    for (int y = ring.y0; y < ring.y1; y++) for (int x = ring.x0; x < ring.x1; x++) {
+      int d = 0;
+      if (x < sel.x0) d = sel.x0 - x;
+      if (x >= sel.x1 && x - sel.x1 + 1 > d) d = x - sel.x1 + 1;
+      if (y < sel.y0 && sel.y0 - y > d) d = sel.y0 - y;
+      if (y >= sel.y1 && y - sel.y1 + 1 > d) d = y - sel.y1 + 1;
+      if (!d) continue;
+      uint32_t *p = &S.fb[(size_t)y * S.W + x];
+      *p = d <= 2 ? 0xffffffffu : over(premul(0, 120), *p);
+    }
+  }
+  if (choosing && !S.snip.dragging && S.snip.hint) {
+    Rect h = rect_meet(S.snip.hint_box, r);
+    for (int y = h.y0; y < h.y1; y++) for (int x = h.x0; x < h.x1; x++) {
+      uint32_t c = S.snip.hint[(size_t)(y - S.snip.hint_box.y0) * S.snip.hint_w + (x - S.snip.hint_box.x0)];
+      if (c) S.fb[(size_t)y * S.W + x] = over(c, S.fb[(size_t)y * S.W + x]);
+    }
+  }
+}
+
+// The folder snips go in: Mathboard in the Pictures folder (XDG_PICTURES_DIR, "Resimler" on a Turkish system),
+// else in the home folder. `where` gets how to name it in a message. 0 if it can't be made.
+static int snips_folder(char *out, size_t n, char *where, size_t wn) {
+  const char *home = getenv("HOME"), *xdg = getenv("XDG_CONFIG_HOME");
+  if (!home) home = "/tmp";
+  char pics[700] = "", cfg[600], line[700];
+  if (xdg && *xdg) snprintf(cfg, sizeof cfg, "%s/user-dirs.dirs", xdg);
+  else snprintf(cfg, sizeof cfg, "%s/.config/user-dirs.dirs", home);
+  FILE *f = fopen(cfg, "r");
+  if (f) {
+    while (fgets(line, sizeof line, f)) {
+      if (strncmp(line, "XDG_PICTURES_DIR=\"", 18)) continue;
+      char *v = line + 18, *end = strchr(v, '"');
+      if (end) *end = 0;
+      if (!strncmp(v, "$HOME", 5)) snprintf(pics, sizeof pics, "%s%s", home, v + 5);
+      else snprintf(pics, sizeof pics, "%s", v);
+    }
+    fclose(f);
+  }
+  struct stat st;
+  if (!*pics || stat(pics, &st) || !S_ISDIR(st.st_mode)) {
+    snprintf(pics, sizeof pics, "%s/Pictures", home);
+    if (stat(pics, &st) || !S_ISDIR(st.st_mode)) snprintf(pics, sizeof pics, "%s", home);
+  }
+  snprintf(out, n, "%s/Mathboard", pics);
+  mkdir(out, 0755);
+  const char *base = strrchr(pics, '/');
+  if (!strcmp(pics, home) || !base) snprintf(where, wn, "%s \xe2\x80\xba Mathboard", L("Home folder", "Ev klasörü"));
+  else snprintf(where, wn, "%s \xe2\x80\xba Mathboard", base + 1);
+  return stat(out, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+// Saves a PNG in the snips' folder, named by the time (never over another file); 0 if it couldn't.
+static int save_snip(const uint8_t *png, size_t n, char *folder, size_t fn, char *where, size_t wn) {
+  if (!snips_folder(folder, fn, where, wn)) return 0;
+  time_t now = time(NULL);
+  struct tm tm;
+  localtime_r(&now, &tm);
+  char stamp[64], path[1000];
+  strftime(stamp, sizeof stamp, "%Y-%m-%d %H.%M.%S", &tm);
+  for (int k = 1; k < 100; k++) {
+    if (k == 1) snprintf(path, sizeof path, "%s/Mathboard %s.png", folder, stamp);
+    else snprintf(path, sizeof path, "%s/Mathboard %s (%d).png", folder, stamp, k);
+    FILE *f = fopen(path, "wbx");
+    if (!f) continue; // there already is one (or it can't be written: the next try says the same)
+    int ok = fwrite(png, 1, n, f) == n;
+    if (fclose(f) || !ok) { remove(path); return 0; }
+    return 1;
+  }
+  return 0;
+}
+
+static void snip_end(void);
+
+// The chosen part from the drag, kept on the board; marks what changed.
+static void snip_select(void) {
+  Rect old = S.snip.sel;
+  int x0 = (int)floor(fmin(S.snip.ax, S.snip.bx)), y0 = (int)floor(fmin(S.snip.ay, S.snip.by));
+  int x1 = (int)ceil(fmax(S.snip.ax, S.snip.bx)), y1 = (int)ceil(fmax(S.snip.ay, S.snip.by));
+  if (x1 <= x0) x1 = x0 + 1;
+  if (y1 <= y0) y1 = y0 + 1;
+  S.snip.sel = rect_meet((Rect){ x0, y0, x1, y1 }, full_rect());
+  Rect a = rect_empty(old) ? old : (Rect){ old.x0 - 3, old.y0 - 3, old.x1 + 3, old.y1 + 3 };
+  Rect b = rect_empty(S.snip.sel) ? S.snip.sel : (Rect){ S.snip.sel.x0 - 3, S.snip.sel.y0 - 3, S.snip.sel.x1 + 3, S.snip.sel.y1 + 3 };
+  if (rect_empty(old)) mark(full_rect()); // the first part: everything else dims... it already is; the part clears
+  else mark(rect_union(a, b));
+}
+
+static int read_file(const char *path, uint8_t **data, size_t *n);
+
+// Keeps a snip (`png`, which it takes, of w x h): saved in the snips folder and put on the clipboard; a message says
+// where.
+static void snip_keep(uint8_t *png, size_t n, int w, int h) {
+  char folder[800] = "", where[300] = "";
+  int saved = png && save_snip(png, n, folder, sizeof folder, where, sizeof where);
+  int took = png ? clipboard_take(png, n) : 0, copied = took == 1; // the clipboard keeps the PNG
+  (void)w; (void)h;
+
+  // No message when it worked: the snip, shown enlarged, says so. Only if it couldn't be kept at all.
+  (void)folder; (void)where; (void)took;
+  if (!saved && !copied) {
+    toast_show(0, L("The snip couldn't be kept", "Ekran alıntısı alınamadı"), L("There may not be enough memory or disk space.", "Bellek ya da disk alanı yetmiyor olabilir."), NULL);
+  }
+}
+
+// Takes the chosen part (or all of it, after a click): saved, put on the clipboard, then shown enlarged.
+static void snip_take(void) {
+  Rect sel = S.snip.sel;
+  if (rect_empty(sel) || (sel.x1 - sel.x0 < 8 && sel.y1 - sel.y0 < 8)) sel = full_rect(); // a click: all of it
+  S.snip.sel = sel; S.snip.on = 2; S.snip.dragging = 0;
+  int w = sel.x1 - sel.x0, h = sel.y1 - sel.y0;
+  size_t n = 0;
+  uint8_t *png = png_encode(S.snip.shot + (size_t)sel.y0 * S.W + sel.x0, w, h, S.W, &n);
+  snip_keep(png, n, w, h);
+  free(S.snip.taken);
+  S.snip.taken = xalloc((size_t)w * h * 4); S.snip.taken_w = w; S.snip.taken_h = h;
+  for (int y = 0; y < h; y++) memcpy(S.snip.taken + (size_t)y * w, S.snip.shot + (size_t)(sel.y0 + y) * S.W + sel.x0, (size_t)w * 4);
+  free(S.snip.taken_back); S.snip.taken_back = S.snip.shot; S.snip.shot = NULL; S.snip.taken_x = sel.x0; S.snip.taken_y = sel.y0; // the screen, kept to show round it
+  snip_end(); // no flash or sound: the picture, enlarged, shows it was taken
+}
+
+// Whether the screen still shows a window's picture (premultiplied, ww x wh, its top left at x, y): more than half
+// of its opaque pixels are there exactly. A compositor can take a while to take a window away after it's hidden.
+static int still_shown(const uint32_t *pic, int ww, int wh, int x, int y) {
+  if (!pic) return 0;
+  Rect r = rect_meet((Rect){ x, y, x + ww, y + wh }, (Rect){ 0, 0, DisplayWidth(S.dpy, S.screen), DisplayHeight(S.dpy, S.screen) });
+  if (rect_empty(r)) return 0;
+  int w = r.x1 - r.x0, h = r.y1 - r.y0;
+  uint32_t *got = xalloc((size_t)w * h * 4);
+  long opaque = 0, same = 0;
+  if (read_screen(got, r.x0, r.y0, w, h))
+    for (int yy = 0; yy < h; yy++) for (int xx = 0; xx < w; xx++) {
+      uint32_t c = pic[(size_t)(yy + r.y0 - y) * ww + (xx + r.x0 - x)];
+      if (c >> 24 != 255) continue;
+      opaque++;
+      same += got[(size_t)yy * w + xx] == c;
+    }
+  free(got);
+  return opaque > 0 && same * 2 > opaque;
+}
+
+// The snip's picture came: the board shows it, dimmed, to choose a part of.
+static void snip_choose(uint32_t *shot) {
+  S.snip.shot = shot; S.snip.on = 1;
+  S.snip.sel = (Rect){ 0, 0, 0, 0 }; S.snip.dragging = 0;
+  snip_make_hint();
+  stop_anim(&S.board_opacity); S.board_opacity = 1; set_board_opacity();
+  XDefineCursor(S.dpy, S.win, S.cur_draw);
+  if (!S.mapped) { set_states(); XMapRaised(S.dpy, S.win); } // shown on MapNotify, which also gives it the keyboard
+  else XSetInputFocus(S.dpy, S.win, RevertToParent, CurrentTime);
+  mark(full_rect());
+}
+
+static void snip_failed(const char *title, const char *sub) {
+  S.snip.was_drawing = S.drawing; // nothing to put back but the menu
+  snip_end();
+  toast_show(0, title, sub, NULL);
+}
+
+// Asks the desktop for the picture (Wayland, where the screen can't be read): first quietly, for the whole screen,
+// to choose a part of here as on X11 (the first time, the desktop may ask once whether to allow it).
+static void snip_ask_desktop(int interactive) {
+  char parent[40] = "";
+  if (S.mapped) snprintf(parent, sizeof parent, "x11:%lx", (unsigned long)S.win);
+  if (!portal_shot_start(parent, interactive)) {
+    snip_failed(L("Snips don't work on this desktop", "Ekran alıntısı bu masaüstünde çalışmıyor"),
+                L("It doesn't offer screenshots to apps. On Pardus (X11) they work.", "Uygulamalara ekran görüntüsü vermiyor. Pardus'ta (X11) çalışır."));
+    return;
+  }
+  S.snip.on = interactive ? 5 : 4; S.snip.asked_t = now_ms();
+}
+
+// The desktop's answer (called while waiting).
+static void snip_desktop_answer(void) {
+  if (S.snip.again_t) {
+    if (now_ms() < S.snip.again_t) return;
+    S.snip.again_t = 0;
+    snip_ask_desktop(0);
+    return;
+  }
+  char *path = NULL;
+  int a = portal_shot_poll(&path);
+  if (a == 0) {
+    if (S.snip.on == 4 && now_ms() - S.snip.asked_t > 120000) { portal_shot_cancel(); snip_end(); } // nobody answered
+    return;
+  }
+  if (a == -2) { snip_end(); return; } // cancelled
+  if (a == -1) {
+    if (S.snip.on == 4 && !S.mapped && !S.snip.fronted) {
+      // GNOME asks whether to allow it only when the app asking is in front: the board comes in front (see-through,
+      // drawing is off) and it's asked again
+      S.snip.fronted = 1;
+      stop_anim(&S.board_opacity); S.board_opacity = 0; set_board_opacity();
+      set_states(); XMapRaised(S.dpy, S.win); // MapNotify gives it the keyboard, while a snip is on
+      S.snip.again_t = now_ms() + 400;
+      return;
+    }
+    if (S.snip.on == 4) snip_ask_desktop(1); // not allowed quietly: the desktop's own tool, where the user picks the part
+    else snip_failed(L("The desktop didn't give a screenshot", "Masaüstü ekran görüntüsü vermedi"),
+                     L("It may have been refused in its settings.", "Ayarlarında engellenmiş olabilir."));
+    return;
+  }
+  // The picture, in a file the desktop just made for us: read, then removed (the snip is saved in our folder).
+  if (S.snip.on == 4 && now_ms() - S.snip.asked_t > 1200 && !S.snip.asked_again) {
+    // So long: the desktop asked whether to allow it (the first time), and its question may be in the picture.
+    // Asked again once it has gone (quietly now).
+    unlink(path); free(path);
+    S.snip.asked_again = 1; S.snip.again_t = now_ms() + 600;
+    return;
+  }
+  size_t n = 0;
+  uint8_t *data = NULL;
+  if (!read_file(path, &data, &n)) data = NULL;
+  unlink(path);
+  free(path);
+  int pw = 0, ph = 0;
+  uint32_t *pic = data ? png_decode(data, n, &pw, &ph) : NULL;
+  if (!pic) {
+    free(data);
+    snip_failed(L("The screenshot couldn't be read", "Ekran görüntüsü okunamadı"), L("Try again.", "Tekrar deneyin."));
+    return;
+  }
+  if (S.snip.on == 5) { // already the part the user chose, in the desktop's tool: kept as it is
+    free(S.snip.taken); S.snip.taken = pic; S.snip.taken_w = pw; S.snip.taken_h = ph;
+    S.snip.on = 2; S.snip.flash = 0;
+    snip_keep(data, n, pw, ph); // the desktop's PNG as it is
+    snip_end();
+    return;
+  }
+  free(data);
+  // The whole screen, perhaps at another scale than the X screen's: the board's part of it, at the board's size.
+  double kx = (double)pw / DisplayWidth(S.dpy, S.screen), ky = (double)ph / DisplayHeight(S.dpy, S.screen);
+  uint32_t *shot = xalloc((size_t)S.W * S.H * 4);
+  for (int y = 0; y < S.H; y++) {
+    int sy = (int)((S.win_y + y + 0.5) * ky);
+    if (sy >= ph) sy = ph - 1;
+    for (int x = 0; x < S.W; x++) {
+      int sx = (int)((S.win_x + x + 0.5) * kx);
+      if (sx >= pw) sx = pw - 1;
+      shot[(size_t)y * S.W + x] = pic[(size_t)sy * pw + sx];
+    }
+  }
+  free(pic);
+  snip_choose(shot);
+}
+
+// Starts a snip: a still picture of the screen as it's shown, without the menu, to choose a part of.
+static void snip_start(void) {
+  if (S.snip.on) return;
+  settle();
+  panel_close();
+  set_hover(-1);
+  arm_close(0); tip_hide();
+  S.snip.on = 3; // taking the picture: input waits
+  S.snip.was_drawing = S.drawing; S.snip.asked_again = S.snip.fronted = 0; S.snip.again_t = 0;
+  int toast_was = T.win && T.img && T.shown > 0;
+  toast_hide_now();
+  XUnmapWindow(S.dpy, M.win);
+  if (P.win) { stop_anim(&P.shown); P.shown = 0; XUnmapWindow(S.dpy, P.win); }
+  XSync(S.dpy, False);
+  if (S.mapped) { mark(full_rect()); present_now(); } // what the menu covered, drawn again
+  // The apps under the menu draw themselves again, and a compositor takes the menu (and a message) off the screen:
+  // at least 100 ms, then until neither shows any more (a slow computer's compositor may need longer), up to 1.5 s.
+  // On Wayland the screen can't be read to see: a fixed while, before the desktop is asked.
+  double t0 = now_ms();
+  for (;;) {
+    pump();
+    if (!S.shm_busy) present();
+    XFlush(S.dpy);
+    double waited = now_ms() - t0;
+    if (waited >= (S.xwayland ? 150 : 1500)) break;
+    if (!S.xwayland && waited >= 100 && !still_shown(M.px, M.ww, M.wh, M.x - M.m, M.y - M.m) && !(toast_was && still_shown(T.px, T.ww, T.wh, T.x, T.y))) break;
+    struct timespec ts = { 0, 15000000 };
+    nanosleep(&ts, NULL);
+  }
+  present_now();
+  if (S.xwayland) {
+    // GNOME's screen recording service gives one frame silently; else the screenshot portal (with its sound)
+    int pw = 0, ph = 0;
+    uint32_t *pic = mutter_shot(S.win_x, S.win_y, S.W, S.H, &pw, &ph);
+    if (!pic) { snip_ask_desktop(0); return; }
+    uint32_t *shot = xalloc((size_t)S.W * S.H * 4);
+    for (int y = 0; y < S.H; y++) { // at the board's size, if the desktop's scale made it another
+      int sy = (int)((y + 0.5) * ph / S.H);
+      for (int x = 0; x < S.W; x++) shot[(size_t)y * S.W + x] = pic[(size_t)sy * pw + (int)((x + 0.5) * pw / S.W)];
+    }
+    free(pic);
+    snip_choose(shot);
+    return;
+  }
+  uint32_t *shot = xalloc((size_t)S.W * S.H * 4);
+  if (!read_screen(shot, S.win_x, S.win_y, S.W, S.H)) {
+    free(shot);
+    snip_failed(L("The screen couldn't be read", "Ekran okunamadı"), L("Try again.", "Tekrar deneyin."));
+    return;
+  }
+  snip_choose(shot);
+}
+
+// ---- The enlarged snip ----
+
+// One pixel of img (w x h) at (u, v), between its pixels (bilinear); its edge pixels beyond it.
+static uint32_t sample(const uint32_t *img, int w, int h, double u, double v) {
+  int xa = (int)floor(u), ya = (int)floor(v);
+  double fx = u - xa, fy = v - ya;
+  int xb = xa + 1, yb = ya + 1;
+  xa = xa < 0 ? 0 : xa > w - 1 ? w - 1 : xa; xb = xb < 0 ? 0 : xb > w - 1 ? w - 1 : xb;
+  ya = ya < 0 ? 0 : ya > h - 1 ? h - 1 : ya; yb = yb < 0 ? 0 : yb > h - 1 ? h - 1 : yb;
+  const uint32_t *ra = img + (size_t)ya * w, *rb = img + (size_t)yb * w;
+  uint32_t c = 0xff000000u;
+  for (int sh = 0; sh < 24; sh += 8) {
+    double top = (ra[xa] >> sh & 255) * (1 - fx) + (ra[xb] >> sh & 255) * fx;
+    double bot = (rb[xa] >> sh & 255) * (1 - fx) + (rb[xb] >> sh & 255) * fx;
+    c |= (uint32_t)lround(top * (1 - fy) + bot * fy) << sh;
+  }
+  return c;
+}
+
+// The background: the whole screen zoomed in so that the part taken is as large as the board allows (beside the
+// menu, keeping its shape, smoothly scaled); round it, the rest of the screen at the same zoom, at half its
+// brightness; a border round the part. Without the screen (the desktop's own screenshot tool): dark grey round it.
+static void zoom_render(void) {
+  free(Z.view);
+  Z.view = xalloc((size_t)S.W * S.H * 4);
+  // beside the menu, not under it: the side it's on is kept clear
+  int m = px(20), left = m, right = m, mx0 = M.x - S.win_x, mx1 = mx0 + BAR_W;
+  if (mx1 > 0 && mx0 < S.W) {
+    if (mx0 + mx1 < S.W) left = mx1 + m > m ? mx1 + m : m;
+    else right = S.W - mx0 + m > m ? S.W - mx0 + m : m;
+  }
+  if (left + right > S.W / 2) left = right = m; // too narrow a board for that
+  double k = fmin((double)(S.W - left - right) / Z.w, (double)(S.H - 2 * m) / Z.h);
+  if (k <= 0) k = fmin((double)S.W / Z.w, (double)S.H / Z.h);
+  int dw = (int)lround(Z.w * k), dh = (int)lround(Z.h * k), x0 = left + (S.W - left - right - dw) / 2, y0 = (S.H - dh) / 2;
+  if (dw < 1) dw = 1;
+  if (dh < 1) dh = 1;
+  int whole = Z.back && Z.bw == S.W && Z.bh == S.H; // the screen it came from, to fill round it
+  const uint32_t *img = whole ? Z.back : Z.src;
+  int iw = whole ? Z.bw : Z.w, ih = whole ? Z.bh : Z.h;
+  double ox = whole ? Z.sx : 0, oy = whole ? Z.sy : 0; // where the part is in img
+  for (int y = 0; y < S.H; y++) {
+    double v = oy + (y - y0 + 0.5) / k - 0.5;
+    int in_y = y >= y0 && y < y0 + dh;
+    uint32_t *out = Z.view + (size_t)y * S.W;
+    for (int x = 0; x < S.W; x++) {
+      double u = ox + (x - x0 + 0.5) / k - 0.5;
+      if (in_y && x >= x0 && x < x0 + dw) out[x] = sample(img, iw, ih, u, v);
+      else if (whole && u > -0.5 && v > -0.5 && u < iw - 0.5 && v < ih - 0.5) out[x] = 0xff000000u | scale(sample(img, iw, ih, u, v), 128);
+      else out[x] = 0xff202124u;
+    }
+  }
+  // the border: white just outside the picture, then a thin dark line, so it shows on anything
+  int bw = px(3) > 2 ? px(3) : 2;
+  for (int y = y0 - bw - 1; y < y0 + dh + bw + 1; y++) {
+    if (y < 0 || y >= S.H) continue;
+    for (int x = x0 - bw - 1; x < x0 + dw + bw + 1; x++) {
+      if (x < 0 || x >= S.W || (x >= x0 && x < x0 + dw && y >= y0 && y < y0 + dh)) continue;
+      int outer = x < x0 - bw || x >= x0 + dw + bw || y < y0 - bw || y >= y0 + dh + bw;
+      uint32_t *o = &Z.view[(size_t)y * S.W + x];
+      *o = outer ? 0xff000000u | scale(*o, 150) : 0xffffffffu;
+    }
+  }
+  mark(full_rect());
+}
+
+// Every stroke shown now is put away (as clearing does, so Undo could bring it back); their ids, or NULL.
+static int *put_away(int *n) {
+  int *ids = malloc(sizeof(int) * (S.nstrokes + 1));
+  *n = 0;
+  for (int i = 0; i < S.nstrokes; i++) if (S.strokes[i].alive) { S.strokes[i].alive = 0; ids[(*n)++] = i; }
+  if (!*n) { free(ids); return NULL; }
+  push_op(ids, *n, 0);
+  return ids;
+}
+
+// Shows `pic` (w x h, which it takes) enlarged on the board, on a page of its own: the drawing there is set aside
+// until it closes. A new snip while one is shown replaces the picture and starts its page afresh.
+static void zoom_open(uint32_t *pic, int w, int h, uint32_t *back, int bx, int by) {
+  settle();
+  free(Z.src);
+  Z.src = pic; Z.w = w; Z.h = h;
+  free(Z.back);
+  Z.back = back; Z.bw = S.W; Z.bh = S.H; Z.sx = bx; Z.sy = by;
+  int n = 0, *ids = put_away(&n);
+  if (!Z.view) { // the drawing from before: kept to come back
+    if (ids) { Z.aside = malloc(sizeof(int) * n); memcpy(Z.aside, ids, sizeof(int) * n); Z.naside = n; }
+  } // else what was drawn on the last picture just goes, as clearing it would
+  zoom_render();
+  redraw_region(full_rect());
+  render_icons();
+}
+
+// Closes the enlarged snip: what was drawn on it is cleared (Undo brings it back) and the drawing from before returns.
+static void zoom_close(void) {
+  if (!Z.view) return;
+  settle();
+  int n = 0;
+  put_away(&n);
+  if (Z.naside) {
+    for (int i = 0; i < Z.naside; i++) S.strokes[Z.aside[i]].alive = 1;
+    push_op(Z.aside, Z.naside, 1); // the op keeps the ids
+    Z.aside = NULL; Z.naside = 0;
+  }
+  free(Z.view); Z.view = NULL;
+  free(Z.src); Z.src = NULL;
+  free(Z.back); Z.back = NULL;
+  redraw_region(full_rect());
+  render_icons();
+}
+
+// Ends a snip, taken or not: the board goes back to how it was (or away, if drawing was off) and the menu returns.
+static void snip_end(void) {
+  if (!S.snip.on) return;
+  if (S.snip.on >= 4) portal_shot_cancel();
+  stop_anim(&S.snip.flash);
+  S.snip.on = 0; S.snip.dragging = 0;
+  free(S.snip.shot); S.snip.shot = NULL;
+  free(S.snip.hint); S.snip.hint = NULL;
+  XDefineCursor(S.dpy, S.win, S.tool == ERASER ? S.cur_erase : S.cur_draw);
+  uint32_t *pic = S.snip.taken, *back = S.snip.taken_back; S.snip.taken = S.snip.taken_back = NULL;
+  if (!pic) { free(back); back = NULL; }
+  if (!S.snip.was_drawing && !pic) {
+    S.unmap_expected = 1; XUnmapWindow(S.dpy, S.win);
+    XSetInputFocus(S.dpy, PointerRoot, RevertToPointerRoot, CurrentTime);
+  } else mark(full_rect());
+  XMapRaised(S.dpy, M.win); M.dirty = 1;
+  if (T.open) XRaiseWindow(S.dpy, T.win);
+  if (pic) { // the snip, enlarged, to draw on: drawing turns on for it
+    zoom_open(pic, S.snip.taken_w, S.snip.taken_h, back, S.snip.taken_x, S.snip.taken_y);
+    if (!S.drawing) set_drawing(1);
+  }
+}
+
+// The pointer or a finger while snipping (board coordinates): press and drag to choose, let go to take it.
+// The right button cancels.
+static void snip_input(int begin, int moving, int end, double x, double y, int button, int touch, long id) {
+  if (S.snip.on != 1) return;
+  if (begin && button == 3) { snip_end(); return; }
+  if (begin && !S.snip.dragging && x >= S.snip.cancel_box.x0 && x < S.snip.cancel_box.x1 && y >= S.snip.cancel_box.y0 && y < S.snip.cancel_box.y1) {
+    snip_end(); // the hint's Cancel
+    return;
+  }
+  if (begin && button == 1 && !S.snip.dragging) {
+    S.snip.dragging = 1; S.snip.touch = touch; S.snip.id = id;
+    S.snip.ax = S.snip.bx = x; S.snip.ay = S.snip.by = y;
+    mark(S.snip.hint_box); // the hint goes while choosing
+    snip_select();
+    return;
+  }
+  if (!S.snip.dragging || touch != S.snip.touch || (touch && id != S.snip.id)) return;
+  if (moving) { S.snip.bx = x; S.snip.by = y; snip_select(); }
+  else if (end && (touch || button == 1)) { S.snip.bx = x; S.snip.by = y; snip_select(); snip_take(); }
+}
+
 // ---- The settings panel (declared with the menu) ----
 
 static void save_settings(void);
@@ -1610,7 +2523,7 @@ static double *slider_value(int key) {
 }
 static int check_on(int key) {
   return key == CK_SHARP ? pens[MARKER].look.taperStart > 0 || pens[MARKER].look.taperEnd > 0
-       : key == CK_STRING ? S.show_string : key == CK_STRAIGHT ? pens[HIGHLIGHTER].straight : S.erase_hl_only;
+       : key == CK_STRING ? S.show_string : key == CK_STRAIGHT ? pens[HIGHLIGHTER].straight : key == CK_FILL ? S.fill : S.erase_hl_only;
 }
 
 static void add_widget(int kind, int key, double x, double y, double w, double h) { if (P.n < 16) P.w[P.n++] = (Widget){ kind, key, x, y, w, h }; }
@@ -1630,10 +2543,11 @@ static void panel_layout(void) {
   if (pen) { sliders[ns++] = SL_SIZE; sliders[ns++] = SL_STAB; if (pens[t].look.nib) sliders[ns++] = SL_NIB; }
   else sliders[ns++] = SL_ERASER;
   for (int i = 0; i < ns; i++) { add_widget(W_SLIDER, sliders[i], 15, y + 29.1, 260, 18); y += 54.4; }
-  int checks[3], nc = 0;
+  int checks[4], nc = 0;
   if (t == MARKER) checks[nc++] = CK_SHARP;
   if (pen) checks[nc++] = CK_STRING;
   if (t == HIGHLIGHTER) checks[nc++] = CK_STRAIGHT;
+  if (pen) checks[nc++] = CK_FILL; // Fill shapes (S), for every pen
   if (!pen) checks[nc++] = CK_ERASE_HL;
   for (int i = 0; i < nc; i++) { P.lines[P.nlines++] = y; add_widget(W_CHECK, checks[i], 15, y + 1, 260, 36.2); y += 37.2; }
   P.lines[P.nlines++] = y; // the menu's size: a label, then the sizes as buttons
@@ -1641,7 +2555,7 @@ static void panel_layout(void) {
   y += 38;
   y += 6; // .panel-foot
   P.lines[P.nlines++] = -y;
-  char *label = t < ERASER ? "Reset this pen" : "Reset the eraser";
+  const char *label = t < ERASER ? L("Reset this pen", "Bu kalemi sıfırla") : L("Reset the eraser", "Silgiyi sıfırla");
   add_widget(W_RESET, 0, 7, y + 9, text_draw(NULL, label, 0, 0, 0, 13 * UI, 0, (Rect){ 0 }) / UI + 16, 30.2);
   P.h = y + 9 + 30.2 + 10 + 1;
 }
@@ -1727,7 +2641,7 @@ static void panel_paint(void) {
   Rect ic = panel_rect(17, 15, 24, 24);
   icon_stroke(&P.cov, ICONS[t], P.m + 21 * (float)UI, P.m + 19 * (float)UI, 16 * (float)UI, 2, ic);
   panel_fill(ic, t < ERASER ? pens[t].color : TEXT, 255);
-  panel_text(TOOL_TITLES[t], 52, 13 + (28 - 19.6) / 2, 19.6, 14, 1, 0, TEXT);
+  panel_text(TOOL_TITLES[t][TR], 52, 13 + (28 - 19.6) / 2, 19.6, 14, 1, 0, TEXT);
   for (int i = 0; i < P.nlines; i++) panel_hline(fabs(P.lines[i]), P.lines[i] < 0 ? 1 : 15, P.lines[i] < 0 ? PANEL_W - 1 : 275);
   for (int i = 0; i < P.n; i++) {
     Widget *w = &P.w[i];
@@ -1747,7 +2661,7 @@ static void panel_paint(void) {
       double f = fmin(1, fmax(0, (v - SLIDER[w->key].min) / (SLIDER[w->key].max - SLIDER[w->key].min)));
       char value[32];
       snprintf(value, sizeof value, "%g%s", shown, SLIDER[w->key].unit);
-      panel_text(SLIDER[w->key].label, 15, w->y - 21.9, 18.2, 13, 0, 0, TEXT);
+      panel_text(SLIDER[w->key].label[TR], 15, w->y - 21.9, 18.2, 13, 0, 0, TEXT);
       panel_text(value, 275, w->y - 21.9, 18.2, 13, 0, 1, MUTED);
       double cy = w->y + 9, cx = w->x + 8 + f * (w->w - 16), r = P.dragging == i ? 8 * 1.12 : 8;
       panel_roundrect(w->x, cy - 2, w->w, 4, 2, INK, TRACK_A); // the track, filled up to the value
@@ -1757,14 +2671,14 @@ static void panel_paint(void) {
       panel_disc(cx, cy, r - 2, SURFACE, 255);
     } else if (w->kind == W_CHECK) { // a label, and a switch on the right
       int on = check_on(w->key);
-      panel_text(CHECK_LABEL[w->key], 15, w->y + 9, 18.2, 13, 0, 0, TEXT);
+      panel_text(CHECK_LABEL[w->key][TR], 15, w->y + 9, 18.2, 13, 0, 0, TEXT);
       double sx = 245, sy = w->y + 9.1;
       panel_roundrect(sx, sy, 30, 18, 9, on ? TEXT : INK, on ? 255 : TRACK_A);
       double kx = sx + 2 + (on ? 12 : 0) + 7;
       panel_disc(kx, sy + 9 + 1, 7.3, 0, 40);
       panel_disc(kx, sy + 9, 7, SURFACE, 255);
     } else if (w->kind == W_SIZE) {
-      if (w->key == 0) panel_text("Menu size", 15, w->y - 4 + 9, 18.2, 13, 0, 0, TEXT);
+      if (w->key == 0) panel_text(L("Menu size", "Menü boyutu"), 15, w->y - 4 + 9, 18.2, 13, 0, 0, TEXT);
       int on = lround(UI * 100) == MENU_SIZES[w->key];
       if (on) {
         panel_roundrect(w->x, w->y, w->w, w->h, 8, TEXT, 255);
@@ -1776,7 +2690,7 @@ static void panel_paint(void) {
       panel_text(label, w->x + w->w / 2, w->y + (w->h - 18.2) / 2, 18.2, 13, 0, 2, TEXT);
     } else if (w->kind == W_RESET) {
       if (hov) panel_roundrect(w->x, w->y, w->w, w->h, 8, INK, PHOVER_A);
-      panel_text(t < ERASER ? "Reset this pen" : "Reset the eraser", w->x + 8, w->y + 6, 18.2, 13, 0, 0, TEXT);
+      panel_text(t < ERASER ? L("Reset this pen", "Bu kalemi sıfırla") : L("Reset the eraser", "Silgiyi sıfırla"), w->x + 8, w->y + 6, 18.2, 13, 0, 0, TEXT);
     }
   }
   XPutImage(S.dpy, P.win, S.gc, P.img, 0, 0, 0, 0, P.ww, P.wh);
@@ -1906,6 +2820,7 @@ static void panel_press(double wx, double wy) {
       l->taperEnd = on ? (d->taperEnd ? d->taperEnd : SHARP_ENDS) : 0;
       S.reshape |= 1 << MARKER;
     } else if (w->key == CK_STRING) S.show_string = !S.show_string;
+    else if (w->key == CK_FILL) S.fill = !S.fill;
     else if (w->key == CK_STRAIGHT) pens[HIGHLIGHTER].straight = !pens[HIGHLIGHTER].straight;
     else S.erase_hl_only = !S.erase_hl_only;
   } else if (w->kind == W_SIZE) { set_ui_scale(MENU_SIZES[w->key] / 100.0); return; }
@@ -1946,6 +2861,7 @@ static void apply_reshape(void) {
     if (st->alive) r = rect_union(r, st->box);
   }
   S.reshape = 0;
+  S.changes++; S.change_t = now_ms();
   redraw_region(r);
 }
 
@@ -2041,8 +2957,8 @@ static void make_menu_buffers(void) {
   M.wh = M.full_h + 2 * M.m;
   layout_menu(S.tool);
   size_t n = (size_t)M.ww * M.wh;
-  M.px = xalloc(n * 4); M.deco = xalloc(n * 4); M.xdeco = xalloc(n * 4);
-  M.cov = (Cover){ xalloc(n), M.ww, M.wh }; M.glyph = (Cover){ xalloc(n), M.ww, M.wh }; M.xglyph = (Cover){ xalloc(n), M.ww, M.wh };
+  M.px = xalloc(n * 4); M.deco = xalloc(n * 4);
+  M.cov = (Cover){ xalloc(n), M.ww, M.wh }; M.glyph = (Cover){ xalloc(n), M.ww, M.wh };
   M.img = XCreateImage(S.dpy, S.visual, S.depth, ZPixmap, 0, (char *)M.px, M.ww, M.wh, 32, 0);
   M.key[0] = -1; M.shown_h = -1;
   M.sel_x = col_x(row_col(R_MARKER + S.tool)); M.sel_y = M.row_y[R_MARKER + S.tool];
@@ -2068,7 +2984,7 @@ static void set_ui_scale(double s) {
   if (fabs(s - UI) < 1e-9) return;
   UI = s;
   M.img->data = NULL; XDestroyImage(M.img); // its pixels are M.px, freed here
-  free(M.px); free(M.deco); free(M.xdeco); free(M.cov.px); free(M.glyph.px); free(M.xglyph.px);
+  free(M.px); free(M.deco); free(M.cov.px); free(M.glyph.px);
   free(M.bgs[0]); free(M.bgs[1]); M.bgs[0] = M.bgs[1] = NULL;
   stop_anim(&M.sel_x); stop_anim(&M.sel_y); // the highlight goes straight to its place at the new size
   make_menu_buffers();
@@ -2084,9 +3000,20 @@ static void set_ui_scale(double s) {
   save_settings();
 }
 
+// The desktop's own scale for big screens (Xft.dpi / 96, which GNOME and XFCE set), as the nearest menu size.
+static double desktop_scale(void) {
+  const char *rm = XResourceManagerString(S.dpy), *at = rm ? strstr(rm, "Xft.dpi:") : NULL;
+  if (!at) return 1;
+  double k = strtod(at + 8, NULL) / 96, best = 1;
+  for (int i = 0; i < 4; i++) if (fabs(MENU_SIZES[i] / 100.0 - k) < fabs(best - k)) best = MENU_SIZES[i] / 100.0;
+  return best;
+}
+
 static void setup(void) {
   S.screen = DefaultScreen(S.dpy);
   S.root = RootWindow(S.dpy, S.screen);
+  int xw_op, xw_ev, xw_err;
+  S.xwayland = XQueryExtension(S.dpy, "XWAYLAND", &xw_op, &xw_ev, &xw_err);
   query_monitors();
   Mon *first = &mons[primary_monitor()];
   S.W = first->w; S.H = first->h; S.win_x = first->x; S.win_y = first->y;
@@ -2109,6 +3036,14 @@ static void setup(void) {
   S.a_delete = XInternAtom(S.dpy, "WM_DELETE_WINDOW", False);
   S.a_opacity = XInternAtom(S.dpy, "_NET_WM_WINDOW_OPACITY", False);
   S.a_wm_state = XInternAtom(S.dpy, "WM_STATE", False);
+  S.a_clipboard = XInternAtom(S.dpy, "CLIPBOARD", False);
+  S.a_targets = XInternAtom(S.dpy, "TARGETS", False);
+  S.a_png = XInternAtom(S.dpy, "image/png", False);
+  S.a_timestamp = XInternAtom(S.dpy, "TIMESTAMP", False);
+  S.a_save_targets = XInternAtom(S.dpy, "SAVE_TARGETS", False);
+  S.a_clip_manager = XInternAtom(S.dpy, "CLIPBOARD_MANAGER", False);
+  a_multiple = XInternAtom(S.dpy, "MULTIPLE", False);
+  a_atom_pair = XInternAtom(S.dpy, "ATOM_PAIR", False);
   XSetWMProtocols(S.dpy, S.win, &S.a_delete, 1);
   struct { unsigned long flags, functions, decorations; long input; unsigned long status; } motif = { 2, 0, 0, 0, 0 };
   Atom mh = XInternAtom(S.dpy, "_MOTIF_WM_HINTS", False);
@@ -2130,11 +3065,13 @@ static void setup(void) {
   make_image();
   make_buffers();
   if (!text_init(S.font, sizeof S.font)) note("no font found: the settings will have no words\n");
+  if (!ui_chosen && !S.bench) UI = desktop_scale();
   make_menu_window();
 }
 
 static void resize_to(int w, int h) {
   if (w == S.W && h == S.H) return;
+  if (S.snip.on) snip_end(); // its picture is the board's old size
   if (S.use_shm) { XShmDetach(S.dpy, &S.shm); XSync(S.dpy, False); shmdt(S.shm.shmaddr); S.img->data = NULL; }
   XDestroyImage(S.img);
   free(S.ink); free(S.hl); free(S.bg); free(S.live.px); free(S.tip.px); free(S.fx.px);
@@ -2142,6 +3079,7 @@ static void resize_to(int w, int h) {
   S.dirty = (Rect){ 0, 0, 0, 0 }; // it was for the old size
   make_image(); make_buffers();
   grab_backdrop();
+  if (Z.view) zoom_render();
   S.fx_box = S.tip_box = S.live_box = (Rect){ 0, 0, 0, 0 };
   redraw_region(full_rect());
 }
@@ -2160,6 +3098,7 @@ static void board_moved(void) {
 
 static void board_press(double x, double y, double t, int button, int touch, int dev, long id, int shift) {
   if (button != 1 && button != 3) return; // wheel, middle button: nothing here
+  arm_close(0);
   panel_close(); // a press outside closes the settings, and draws as well (as Mathboard's surface does)
   if (S.g.active && !S.g.finishing) { if (touch && S.g.touch) return; end_gesture(); } // a second touch (a palm) is ignored
   settle();
@@ -2178,6 +3117,7 @@ static void handle_xi(XGenericEventCookie *c) {
   }
   XIDeviceEvent *e = c->data;
   double t = (double)e->time;
+  S.event_time = e->time;
   int on_menu = e->event == M.win, touch = c->evtype >= XI_TouchBegin && c->evtype <= XI_TouchEnd;
   int begin = c->evtype == XI_ButtonPress || c->evtype == XI_TouchBegin;
   int moving = c->evtype == XI_Motion || c->evtype == XI_TouchUpdate;
@@ -2186,6 +3126,15 @@ static void handle_xi(XGenericEventCookie *c) {
   int button = touch ? 1 : e->detail;
   long id = touch ? e->detail : e->detail;
 
+  if (S.snip.on) { // choosing a part to snip, on the board wherever the pointer is (nothing else while the picture's taken)
+    if (S.snip.on == 1 && e->event != T.win) snip_input(begin, moving, end, e->root_x - S.win_x, e->root_y - S.win_y, button, touch, id);
+    if (!(T.win && e->event == T.win)) return;
+  }
+  if (T.win && e->event == T.win) { // the message: its button, or a click to put it away; hovering keeps it
+    if (begin) toast_press(e->event_x, e->event_y);
+    else if (moving && T.open) T.until = fmax(T.until, now_ms() + 2500);
+    return;
+  }
   if (P.win && (e->event == P.win || P.dragging >= 0)) { // the settings panel's (and a slider's drag, wherever it goes)
     if (touch && P.dragging < 0 && !begin) return;
     if (begin && button == 1) panel_press(e->event_x, e->event_y);
@@ -2216,11 +3165,16 @@ static void handle_xi(XGenericEventCookie *c) {
 }
 
 static void handle_key(XKeyEvent *e) {
-  if (!S.drawing) return; // keys are for the apps then
   KeySym k = XLookupKeysym(e, 0);
+  if (S.snip.on) { // Esc: no snip; Enter: all of the screen
+    if ((S.snip.on == 1 || S.snip.on == 4) && k == XK_Escape) snip_end();
+    else if (S.snip.on == 1 && (k == XK_Return || k == XK_KP_Enter) && !S.snip.dragging) { S.snip.sel = (Rect){ 0, 0, 0, 0 }; snip_take(); }
+    return;
+  }
+  if (!S.drawing) return; // keys are for the apps then
   int ctrl = e->state & ControlMask, shift = e->state & ShiftMask;
   if ((k == XK_Shift_L || k == XK_Shift_R) && S.g.active && !S.g.erase && !S.g.finishing) straighten();
-  else if (k == XK_Escape) { if (panel_is_open()) panel_close(); else set_drawing(0); } // Esc closes the settings first
+  else if (k == XK_Escape) { if (panel_is_open()) panel_close(); else if (Z.view) zoom_close(); else set_drawing(0); } // Esc closes the settings, then an enlarged snip, first
   else if (ctrl && k == XK_z && !shift) undo();
   else if (ctrl && ((k == XK_z && shift) || k == XK_y)) redo();
   else if (ctrl) return;
@@ -2235,6 +3189,7 @@ static void handle_key(XKeyEvent *e) {
 // The board was hidden by someone else (minimised): fold to the menu, as stopping drawing does.
 static void board_gone(void) {
   S.mapped = 0;
+  if (S.snip.on) { S.snip.was_drawing = 0; snip_end(); }
   if (!S.drawing) return;
   settle();
   panel_close();
@@ -2253,16 +3208,18 @@ static void handle_event(XEvent *ev) {
   } else if (ev->type == Expose) {
     if (ev->xexpose.window == M.win) M.dirty = 1;
     else if (P.win && ev->xexpose.window == P.win) P.dirty = 1;
+    else if (T.win && ev->xexpose.window == T.win) toast_paint();
     else mark((Rect){ ev->xexpose.x, ev->xexpose.y, ev->xexpose.x + ev->xexpose.width, ev->xexpose.y + ev->xexpose.height });
-  } else if (ev->type == VisibilityNotify && (ev->xvisibility.window == M.win || (P.win && ev->xvisibility.window == P.win))) {
+  } else if (ev->type == VisibilityNotify && (ev->xvisibility.window == M.win || (P.win && ev->xvisibility.window == P.win) || (T.win && ev->xvisibility.window == T.win))) {
     if (ev->xvisibility.state != VisibilityUnobscured) XRaiseWindow(S.dpy, ev->xvisibility.window); // keep the menu and panel on top
   } else if (ev->type == KeyPress) {
     handle_key(&ev->xkey);
   } else if (ev->type == MapNotify && ev->xmap.window == S.win) {
     S.mapped = 1; S.unmap_expected = 0;
     XRaiseWindow(S.dpy, M.win);
+    if (T.open) XRaiseWindow(S.dpy, T.win);
     board_moved();
-    if (S.drawing) XSetInputFocus(S.dpy, S.win, RevertToParent, CurrentTime);
+    if (S.drawing || S.snip.on) XSetInputFocus(S.dpy, S.win, RevertToParent, CurrentTime);
     mark(full_rect());
   } else if (ev->type == UnmapNotify && ev->xunmap.window == S.win) {
     if (S.unmap_expected) { S.mapped = 0; S.unmap_expected = 0; } else board_gone();
@@ -2289,8 +3246,11 @@ static void handle_event(XEvent *ev) {
   } else if (ev->type == ClientMessage) {
     if (ev->xclient.message_type == S.a_toggle) set_drawing(!S.drawing);
     else if ((Atom)ev->xclient.data.l[0] == S.a_delete) S.running = 0;
+  } else if (ev->type == SelectionRequest) {
+    clipboard_request(&ev->xselectionrequest);
   } else if (ev->type == SelectionClear) {
-    S.running = 0; // another copy took over
+    if (ev->xselectionclear.selection == S.a_clipboard) { free(S.clip.data); S.clip.data = NULL; S.clip.n = 0; } // something else was copied
+    else if (ev->xselectionclear.selection == S.a_owner) S.running = 0; // another copy took over
   }
 }
 
@@ -2302,16 +3262,24 @@ static void tick(double now) {
     *a->v = a->from + (a->to - a->from) * ease(a->e, p);
     if (a->v == &S.board_opacity) set_board_opacity();
     else if (a->v == &P.shown) panel_place();
+    else if (a->v == &T.shown) toast_opacity();
+    else if (a->v == &S.snip.flash) mark(S.snip.sel);
     else if (a->v >= M.hover && a->v < M.hover + NROWS) mark_menu_row((int)(a->v - M.hover));
     else M.dirty = 1;
     if (p >= 1) { a->on = 0; if (a->done) a->done(); }
   }
   if (M.gliding) glide_step(now);
+  if (T.open && now >= T.until) toast_hide();
+  if (S.close_armed && now >= S.close_armed) arm_close(0);
+  if (B.row >= 0 && !B.shown && !S.close_armed && now >= B.due && M.hovered == B.row && !M.dragging && !S.g.active && !S.snip.on)
+    tip_show(B.row, row_name(B.row), 0);
 }
 
 // ---- The main loop ----
 
 static void pump(void);
+
+static void save_drawing(void);
 
 // One turn: handle what arrived, update, draw what changed, and wait for more.
 static void loop_once(void) {
@@ -2327,11 +3295,13 @@ static void loop_once(void) {
     S.fps_t0 = t; S.fps_frames = 0; mark(S.fps_box);
   }
   apply_reshape();
+  if (S.snip.on >= 4) snip_desktop_answer();
+  if (S.changes != S.saved_changes && !S.g.active && t - S.change_t >= 1500) save_drawing();
   paint_menu();
   if (P.open && P.dirty) panel_paint();
   if (!S.shm_busy) present();
   XFlush(S.dpy);
-  int busy = animating() || M.gliding || S.g.active;
+  int busy = S.snip.on >= 4 || animating() || M.gliding || S.g.active || T.open || S.close_armed || (B.row >= 0 && !B.shown) || S.changes != S.saved_changes;
   int timeout = S.shm_busy ? 50 : busy ? (int)fmax(1, ceil(S.next_frame - now_ms())) : S.show_fps ? 250 : -1;
   struct pollfd p = { ConnectionNumber(S.dpy), POLLIN, 0 };
   if (!XPending(S.dpy)) poll(&p, 1, timeout);
@@ -2372,7 +3342,7 @@ static void bench_shape(const char *what, const double *xy, int n, int shift, do
   double worst = 0;
   int ring_dumped = 0;
   long frames0 = S.fps_frames;
-  for (double until = now_ms() + 700; now_ms() < until;) {
+  for (double until = now_ms() + SNAP_HOLD_MS + 150; now_ms() < until;) {
     double c0 = now_ms();
     loop_once(); // as the program runs, timers and all
     worst = fmax(worst, now_ms() - c0);
@@ -2389,7 +3359,7 @@ static void bench_shape(const char *what, const double *xy, int n, int shift, do
   int name = S.g.snapped ? S.g.snap.name : SHAPE_NONE;
   end_gesture();
   while (S.g.active) { update_live(); wait_frame(); }
-  printf("%-12s %-9s %s, recognised in %.2f ms; holding still 700 ms drew %ld frames\n", what, shape_name(name),
+  printf("%-12s %-9s %s, recognised in %.2f ms; holding still drew %ld frames\n", what, shape_name(name),
          shift ? "with Shift" : "after holding still", S.snap_ms, held_frames);
   (void)worst;
 }
@@ -2459,11 +3429,11 @@ static void bench(void) {
   if (dump) { // the menu while folding, at a few points, as images: <dump>-menu-<k>.ppm
     char path[600];
     for (int k = 0; k <= 4; k++) {
-      M.fold = k / 4.0; M.rows_a = 1 - fmin(1, k / 3.0); M.extras_a = k == 4; M.dirty = 1; paint_menu();
+      M.fold = k / 4.0; M.rows_a = 1 - fmin(1, k / 3.0); M.dirty = 1; paint_menu();
       snprintf(path, sizeof path, "%s-menu-%d.ppm", dump, k);
       dump_ppm(path, M.px, M.ww, M.wh, M.ww);
     }
-    M.fold = 0; M.rows_a = 1; M.extras_a = 0; M.dirty = 1;
+    M.fold = 0; M.rows_a = 1; M.dirty = 1;
     // hovering, through the same partial repaints as the pointer: a colour lit, then halfway from Clear to Undo
     pick_tool(MARKER); run_for(300);
     set_hover(R_C2); run_for(250);
@@ -2509,6 +3479,182 @@ static void bench(void) {
          S.compositor ? "yes" : "no", S.use_shm ? "yes" : "no");
 }
 
+// ---- Keeping the drawing ----
+//
+// What's drawn is saved (~/.config/mathboard-overlay/drawing) a moment after each change and on closing, so a
+// crash or a close doesn't lose it. The next start opens clear, as the Electron overlay does, and Undo brings it
+// back: it's loaded as a clear that can be undone.
+#define SAVED_DRAWING "drawing"
+static const char DRAWING_MAGIC[4] = { 'M', 'B', 'D', '1' };
+
+static void save_drawing(void) {
+  if (S.bench) return;
+  char path[600], tmp[620];
+  config_path(path, sizeof path, SAVED_DRAWING);
+  uint32_t alive = 0;
+  for (int i = 0; i < S.nstrokes; i++) alive += S.strokes[i].alive;
+  S.saved_changes = S.changes;
+  if (!alive) { remove(path); return; }
+  snprintf(tmp, sizeof tmp, "%s.new", path);
+  FILE *f = fopen(tmp, "wb");
+  if (!f) return;
+  fwrite(DRAWING_MAGIC, 1, 4, f);
+  fwrite(&alive, 4, 1, f);
+  for (int i = 0; i < S.nstrokes; i++) {
+    const Stroke *st = &S.strokes[i];
+    if (!st->alive) continue;
+    uint8_t head[4] = { st->shape ? 1 : 0, (uint8_t)st->pen, (uint8_t)st->hl, (uint8_t)st->fill };
+    uint32_t color = st->color, n = (uint32_t)st->pts.n;
+    fwrite(head, 1, 4, f); fwrite(&color, 4, 1, f); fwrite(&st->look, sizeof st->look, 1, f);
+    if (st->shape) fwrite(st->shape, sizeof *st->shape, 1, f);
+    else { fwrite(&n, 4, 1, f); fwrite(st->pts.p, sizeof(InkPt), n, f); }
+  }
+  int ok = !ferror(f);
+  if (fclose(f) || !ok) remove(tmp);
+  else rename(tmp, path); // whole or not at all
+}
+
+static int finite_look(const InkLook *l) {
+  const double v[] = { l->size, l->stabilizer, l->smoothing, l->cornerAngle, l->thinning, l->taperStart, l->taperEnd, l->nibAngle, l->nibEdge };
+  for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) if (!isfinite(v[i]) || fabs(v[i]) > 1e4) return 0;
+  return l->size > 0 && l->size <= 400 && (l->nib == 0 || l->nib == 1);
+}
+
+// Loads the last drawing as cleared (Undo brings it back). Anything malformed ends the reading there.
+static void load_drawing(void) {
+  if (S.bench) return;
+  char path[600];
+  config_path(path, sizeof path, SAVED_DRAWING);
+  uint8_t *d;
+  size_t len, at = 8;
+  if (!read_file(path, &d, &len)) return;
+  uint32_t count = 0;
+  if (len >= 8 && !memcmp(d, DRAWING_MAGIC, 4)) memcpy(&count, d + 4, 4);
+  int *ids = malloc(sizeof(int) * (count ? count : 1)), n = 0;
+  for (uint32_t k = 0; k < count && ids; k++) {
+    if (len - at < 8 + sizeof(InkLook)) break;
+    uint8_t head[4];
+    uint32_t color;
+    InkLook look;
+    memcpy(head, d + at, 4); memcpy(&color, d + at + 4, 4); memcpy(&look, d + at + 8, sizeof look);
+    at += 8 + sizeof look;
+    if (head[0] > 1 || head[1] > 2 || head[2] > 1 || head[3] > 1 || !finite_look(&look)) break;
+    Pen pen = pens[head[1]];
+    pen.look = look; pen.color = color & 0xffffff; pen.hl = head[2];
+    if (head[0]) { // a shape
+      if (len - at < sizeof(Shape)) break;
+      Shape sh;
+      memcpy(&sh, d + at, sizeof sh);
+      at += sizeof sh;
+      int ok = sh.name > SHAPE_NONE && sh.name <= SHAPE_POLYGON && sh.npaths >= 1 && sh.npaths <= 2;
+      for (int p = 0; ok && p < sh.npaths; p++) {
+        ok = sh.path[p].n >= 1 && sh.path[p].n <= SHAPE_MAX_PTS;
+        for (int q = 0; ok && q < sh.path[p].n; q++) ok = isfinite(sh.path[p].p[q].x) && isfinite(sh.path[p].p[q].y);
+      }
+      if (!ok) break;
+      int fill = S.fill;
+      S.fill = head[3]; // add_shape takes Fill shapes as it is
+      ids[n] = add_shape(&sh, &pen);
+      S.fill = fill;
+    } else {
+      uint32_t np;
+      if (len - at < 4) break;
+      memcpy(&np, d + at, 4);
+      at += 4;
+      if (!np || np > (len - at) / sizeof(InkPt)) break;
+      InkPts pts = { malloc(sizeof(InkPt) * np), (int)np, (int)np };
+      if (!pts.p) break;
+      memcpy(pts.p, d + at, sizeof(InkPt) * np);
+      at += sizeof(InkPt) * np;
+      int ok = 1;
+      for (uint32_t q = 0; ok && q < np; q++) ok = isfinite(pts.p[q].x) && isfinite(pts.p[q].y) && isfinite(pts.p[q].v);
+      if (!ok) { pts_free(&pts); break; }
+      ids[n] = add_stroke(pts, &pen);
+    }
+    S.strokes[ids[n]].pen = head[1]; // (add_stroke reads it from where `pen` is, a copy here)
+    S.strokes[ids[n]].alive = 0;
+    n++;
+  }
+  free(d);
+  if (n) { push_op(ids, n, 0); render_icons(); } // cleared: Undo brings it back
+  else free(ids);
+  S.saved_changes = S.changes; // nothing new to save yet
+}
+
+// ---- An apps-menu entry ----
+//
+// Teachers start it from a USB stick, and next time it should be in the apps menu. So when it starts, it keeps a
+// copy of itself and its icon in ~/.local/share/mathboard-overlay (replacing an older copy) and lists that copy in
+// the apps menu as "Mathboard Overlay" (~/.local/share/applications), even once the stick is gone. No admin rights.
+#include "app-icon.h"
+
+static int read_file(const char *path, uint8_t **data, size_t *n) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return 0;
+  size_t cap = 1 << 16, len = 0;
+  uint8_t *buf = malloc(cap);
+  for (size_t got; buf && (got = fread(buf + len, 1, cap - len, f)) > 0;) {
+    len += got;
+    if (len == cap) { uint8_t *more = realloc(buf, cap *= 2); if (!more) { free(buf); buf = NULL; } else buf = more; }
+  }
+  int ok = buf && !ferror(f);
+  fclose(f);
+  if (!ok) { free(buf); return 0; }
+  *data = buf; *n = len;
+  return 1;
+}
+
+// Writes `data` to `path` unless it already holds it, through a temporary file so it's whole or not at all.
+static void write_if_changed(const char *path, const void *data, size_t n, mode_t mode) {
+  uint8_t *old;
+  size_t on;
+  if (read_file(path, &old, &on)) { int same = on == n && !memcmp(old, data, n); free(old); if (same) return; }
+  char tmp[1100];
+  snprintf(tmp, sizeof tmp, "%s.new", path);
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
+  if (fd < 0) return;
+  int ok = 1;
+  for (size_t at = 0; ok && at < n;) { ssize_t k = write(fd, (const uint8_t *)data + at, n - at); if (k <= 0) ok = 0; else at += (size_t)k; }
+  ok = ok && fchmod(fd, mode) == 0;
+  if (close(fd) || !ok || rename(tmp, path)) unlink(tmp);
+}
+
+static void install_menu_entry(void) {
+  const char *home = getenv("HOME"), *xdg = getenv("XDG_DATA_HOME");
+  if (S.bench || getenv("MATHBOARD_NO_INSTALL") || !home) return;
+  char share[600], dir[700], exe[800], self[1024], icon[800], apps[700], entry_path[800], entry[4096];
+  if (xdg && *xdg) snprintf(share, sizeof share, "%s", xdg);
+  else { snprintf(share, sizeof share, "%s/.local", home); mkdir(share, 0755); snprintf(share, sizeof share, "%s/.local/share", home); }
+  mkdir(share, 0755);
+  snprintf(dir, sizeof dir, "%s/mathboard-overlay", share);
+  mkdir(dir, 0755);
+  snprintf(exe, sizeof exe, "%s/mathboard-overlay", dir);
+  ssize_t k = readlink("/proc/self/exe", self, sizeof self - 1);
+  if (k <= 0) return;
+  self[k] = 0;
+  if (strcmp(self, exe)) { // running from somewhere else (a USB stick, a download): keep this copy
+    uint8_t *bin;
+    size_t n;
+    if (read_file("/proc/self/exe", &bin, &n)) { write_if_changed(exe, bin, n, 0755); free(bin); }
+  }
+  if (access(exe, X_OK) || strpbrk(exe, "\"`$\\")) return; // no copy (or a path the menu can't run)
+  snprintf(icon, sizeof icon, "%s/icon.svg", dir);
+  write_if_changed(icon, APP_ICON_SVG, sizeof APP_ICON_SVG - 1, 0644);
+  snprintf(apps, sizeof apps, "%s/applications", share);
+  mkdir(apps, 0755);
+  snprintf(entry_path, sizeof entry_path, "%s/mathboard-overlay.desktop", apps);
+  snprintf(entry, sizeof entry,
+           "[Desktop Entry]\nType=Application\nName=Mathboard Overlay\n"
+           "GenericName=Draw on the screen\nGenericName[tr]=Ekrana çizim\n"
+           "Comment=Draw over anything on the screen, and snip parts of it\n"
+           "Comment[tr]=Ekrandaki her şeyin üzerine çizin, parçalarını kopyalayın\n"
+           "Exec=\"%s\"\nIcon=%s\nTerminal=false\nStartupNotify=false\nCategories=Education;\n"
+           "Keywords=draw;pen;marker;whiteboard;board;annotate;snip;screenshot;çiz;kalem;tahta;ekran;\n"
+           "Actions=toggle;\n\n[Desktop Action toggle]\nName=Turn drawing on or off\nName[tr]=Çizimi aç ya da kapat\nExec=\"%s\" --toggle\n",
+           exe, icon, exe);
+  write_if_changed(entry_path, entry, strlen(entry), 0644);
+}
+
 // ---- Main ----
 
 static volatile sig_atomic_t stop_requested;
@@ -2536,6 +3682,7 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
+  pick_language();
   S.tool = MARKER;
   S.show_string = 1; S.eraser_r = ERASER_RADIUS;
   memcpy(pen_defaults, pens, sizeof pens);
@@ -2554,13 +3701,25 @@ int main(int argc, char **argv) {
   M.dirty = 1;
   write_diagnostics();
   if (S.bench) { bench(); return 0; }
+  load_drawing();
+  install_menu_entry();
+  if (first_run) { // the two things nobody guesses: the screen is for drawing now, and how to get the apps back
+    toast_show(2, L("Draw anywhere on the screen", "Ekranın her yerine çizebilirsiniz"),
+               L("To use your apps again, tap the arrow in the menu. Pick a pen to draw again.",
+                 "Uygulamalarınızı kullanmak için menüdeki oka dokunun. Yeniden çizmek için bir kalem seçin."), NULL);
+    save_settings(); // once
+  }
 
   struct sigaction sa = { 0 };
   sa.sa_handler = on_signal; // no SA_RESTART: poll returns, and the loop ends tidily
   sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
   S.fps_t0 = now_ms();
   while (S.running && !stop_requested) loop_once();
+  settle();
+  zoom_close(); // the drawing it set aside is the one kept
+  if (S.changes != S.saved_changes) save_drawing();
   write_diagnostics();
+  clipboard_handoff(); // a snip can still be pasted after closing
   XCloseDisplay(S.dpy);
   return 0;
 }

@@ -4,13 +4,13 @@ Everything the native overlay doesn't have yet, compared with Mathboard and the 
 
 Priority: **P1** matters in a lesson, **P2** is clearly noticeable, **P3** is polish or an idea. Size: **S** under an hour, **M** a few hours, **L** a day or more.
 
-Already done, for context: marker, nib, highlighter and eraser with the exact `ink.js` look; the stabiliser and the 90 ms stroke catch-up; undo and redo; clear with a fade; dotted paper; stop drawing with the menu folding and the ink fading; dragging and throwing the menu across monitors (the board follows); `--toggle`; palm rejection; the stylus eraser end; F12 fps; `diagnostics.txt`; the Pardus build. Also done: the settings panel (G1 text with FreeType and fontconfig, G6 panels, V14 pen panel with D10–D15, B8 right-click, and a menu size); D7 fill shapes (S), in the menu's last free place; the board leaves taskbars and docks uncovered (their monitor's work area, kept up to date); `make dist` for the single Pardus program; timed work paced to every 8 ms (holding still no longer redraws thousands of times a second); Mathboard's screen menu, laid out two wide by choice (grip on top, buttons in pairs; folded: grip, marker and nib, highlighter and close), with its button sizes, colours, shadow, the Lucide icons read from `index.html`, hover fades, each pen's colour bar); saved settings; shape snapping with the hold ring, lines and arrows that follow the pointer, Shift for straight lines, solid arrow heads, and `tests/compare-shapes.mjs` checking the port against `shapes.js`.
+Already done, for context: marker, nib, highlighter and eraser with the exact `ink.js` look; the stabiliser and the 90 ms stroke catch-up; undo and redo; clear with a fade; dotted paper; stop drawing with the menu folding and the ink fading; dragging and throwing the menu across monitors (the board follows); `--toggle`; palm rejection; the stylus eraser end; F12 fps; `diagnostics.txt`; the Pardus build. Also done: the settings panel (G1 text with FreeType and fontconfig, G6 panels, V14 pen panel with D10–D15, B8 right-click, and a menu size); D7 fill shapes (S), now a switch in the settings panel; **Snip** (the scissors, in the full and the folded menu: a still picture of the screen at full resolution, a part chosen by dragging or all of it by a click, saved as a lossless PNG in Pictures/Mathboard and put on the clipboard as `image/png`, with a message and an "Open folder" button; handed to the clipboard manager on closing; on Wayland, through the desktop's screenshot portal, which also makes S5 done: the menu, drawing and staying on top were checked on GNOME 50 Wayland); Turkish words when the system's language is Turkish; V9 tooltips (a button's name and key after half a second's rest); V15 close confirmation, as a second click on Close (it goes red and says so for 3 s) rather than a dialog; S1 the apps-menu entry and icon (it keeps a copy of itself in `~/.local/share/mathboard-overlay`, so the entry outlives the USB stick); G3's first half, the menu size following `Xft.dpi` until it's chosen; D20 and D21, the drawing saved after each change and on closing, and brought back by Undo on the next start; a first-run message; the board leaves taskbars and docks uncovered (their monitor's work area, kept up to date); `make dist` for the single Pardus program; timed work paced to every 8 ms (holding still no longer redraws thousands of times a second); Mathboard's screen menu, laid out two wide by choice (grip on top, buttons in pairs; folded: grip, the four tools, then snip and close), with its button sizes, colours, shadow, the Lucide icons read from `index.html`, hover fades, each pen's colour bar); saved settings; shape snapping with the hold ring, lines and arrows that follow the pointer, Shift for straight lines, solid arrow heads, and `tests/compare-shapes.mjs` checking the port against `shapes.js`.
 
 ## Groundwork other items need
 
 | # | What | Why | Size |
 |---|------|-----|------|
-| G3 | **HiDPI scaling.** The menu size can be set by hand now (100–200 %). Still to do: start at the screen's own scale (`Xft.dpi`, or the RandR monitor's size in mm), and scale pen sizes and the eraser too, as Electron does with devicePixelRatio. | On a 4K smart board, the menu starts small. | S |
+| G3 | **HiDPI, the rest.** The menu size follows `Xft.dpi` until it's chosen. Still to do: scale pen sizes and the eraser too, as Electron does with devicePixelRatio, and use the RandR monitor's size in mm where `Xft.dpi` isn't set. | On a 4K smart board, the pens draw thin. | S |
 | G5 | **Split `overlay.c`** (about 2,500 lines now, with the settings panel) into `board.c`, `menu.c`, `input.c`, `anim.c`, before it grows much further. | Code health. | S |
 
 ## Drawing: mechanics
@@ -25,8 +25,6 @@ Already done, for context: marker, nib, highlighter and eraser with the exact `i
 | D17 | **Custom colours:** a "+" next to the swatches opens a colour picker; picked colours are kept as swatches (up to 8), and right-clicking one removes it. Needs a native colour picker (hue ring or square) in a panel. | `custom-color`, `MAX_SWATCHES`, `COLORS_KEY` | P2 | M |
 | D18 | **Spotlight (L):** dims everything except a circle around the pointer; `[` and `]` change its size; pens don't draw while it's on. A see-through dark window with a hole would do it, with no per-frame cost. | `#spotlight`, `setSpotlight`, `resizeSpotlight` | P2 | M |
 | D19 | **Invert pen** (difference blend). Impossible over live apps with a compositor. Without one, it could invert against the backdrop picture. | `INVERT`, `#invert` | P3 | M |
-| D20 | **Undo after reopening:** the Electron overlay starts clear, but Undo brings back the last session's drawing. Save strokes on close and load them as one undoable step. | Electron overlay README; `store.js` | P2 | S |
-| D21 | **Autosave while drawing,** so a crash mid-lesson doesn't lose the board. | — | P2 | S |
 | D22 | **Delete key** removes the stroke under the pointer. | `Delete` handler in `app.js` | P3 | S |
 | D23 | **Pen pressure** from tablets and smart-board pens (XI2 valuators): thinner when lighter. New feature: Mathboard only thins by speed. | — | P3 | M |
 | D24 | **Check the stabiliser against `app.js`,** with a node harness like `tests/compare.mjs` that drives `pull`, `stringLength`, `reel` and `catchUpPlan` with the same pointer paths. | `app.js` 1595–1720 | P2 | M |
@@ -40,11 +38,9 @@ Already done, for context: marker, nib, highlighter and eraser with the exact `i
 | V5 | **Key letters on the tool buttons** (D, F, G, E, S), small and dim in a corner. | `#toolbar .tool kbd` | P2 | S, with G1 |
 | V7 | **Swatch selection ring:** the ring grows in (0.15 s) rather than appearing. | `#toolbar .swatch::before` | P3 | S |
 | V8 | **Red hover on Clear?** Not in the screen menu as it stands: `#toolbar .icon-btn:hover` outranks `.icon-btn.danger:hover`, so Clear goes dark like the rest. Only if Mathboard changes. | `style.css` | P3 | S |
-| V9 | **Tooltips** on hover after a short delay, with the button's name and key (for example "Undo (Ctrl+Z)"). | `title=` attributes | P2 | M, with G1 |
 | V11 | **Unfolding near the bottom:** if the full menu wouldn't fit below where the short one is, it rises to fit as it unfolds, animated. Today the menu is just kept clear of the bottom. | `unfoldScreen` (`rise`) | P3 | S |
 | V12 | **Dotted paper fades** in and out (0.28 s and 0.16 s). Could be a separate paper window under the board with an opacity animation, so it costs nothing per frame. | `#paper`, `html.screen-paper #paper` | P2 | M |
 | V13 | **Custom cursors:** Mathboard's crosshair, and an eraser cursor that shows the eraser's real size. Today the eraser uses the X `dotbox` cursor. Needs libXcursor or libXrender ARGB cursors. | `updateCursor` | P2 | S |
-| V15 | **Close confirmation:** "Close Mathboard Overlay? It opens clear next time; press Undo to bring this drawing back." with Cancel and Close, sliding out to the right of the close button; Esc cancels. | `#quit-confirm`, `launcher.js` `openBox` | P1 | M, with G1/G6 |
 | V16 | **Key help (?):** the gestures and keys list, as in Mathboard. | `<dl>` in `index.html` | P3 | M, with G1 |
 | V17 | **The board's shadow and edge** while the full menu unfolds over apps: check it reads well over both dark and light apps. | — | P3 | S |
 | V18 | **Reduced motion:** honour GNOME's "animations off" (`gtk-enable-animations` via XSETTINGS) by shortening the animations, as Mathboard does with `prefers-reduced-motion`. | `reducedMotion` | P3 | S |
@@ -76,11 +72,9 @@ Already done, for context: marker, nib, highlighter and eraser with the exact `i
 
 | # | What | Pri | Size |
 |---|------|-----|------|
-| S1 | **An apps-menu entry and icon,** like the Electron AppImage's `addToAppsMenu`: a `.desktop` file in `~/.local/share/applications`, written on first run. No admin rights needed. | P1 | S |
 | S2 | **A `.deb` for Pardus,** for machines where IT installs software. | P2 | S |
 | S3 | **Pardus testing:** GNOME and XFCE editions, with and without the compositor, on the actual school PC. Check `diagnostics.txt` and F12. | P1 | S (needs the PC) |
 | S4 | **Frozen backdrop without a compositor:** refresh the screen picture each time drawing turns on (done), and maybe offer "refresh background" when apps underneath have changed. | P3 | S |
-| S5 | **XWayland:** the screen can't be read and staying on top is unreliable. Detect this and say so once (needs G1). | P3 | S |
 | S6 | **Record fps in the diagnostics** over a whole session (the slowest seconds, not just averages), so a school run explains itself. | P2 | S |
 | S7 | **Tests in a virtual X server** (Xvfb, if it can be installed) so `--bench` and interaction tests can run without covering the screen. | P3 | M |
 | S8 | **Memory:** five screen-sized buffers (about 40 MB at 1080p, 160 MB at 4K). Fine for now; the `live`, `tip` and `fx` masks could shrink to the stroke's area if old PCs struggle. | P3 | M |
@@ -93,6 +87,6 @@ Neaten handwriting (N), maths typesetting and solving (M), sticky notes (T), pic
 
 1. ~~Groundwork: G4, G2, V2, V3~~ and ~~drawing: D1, D2, D4, D5, D8~~ are done.
 2. **Monitors:** B10 (the board not following the menu back).
-3. **Panels:** V15 close confirmation, D17 custom colours, D27.
-4. **School safety:** S1 apps-menu entry, B3 hotplug, G3 HiDPI, D20/D21 keeping the drawing.
+3. **Panels:** D17 custom colours, D27.
+4. **School safety:** B3 hotplug, G3 HiDPI pens.
 5. **The rest,** by priority.

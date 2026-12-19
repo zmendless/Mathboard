@@ -172,9 +172,16 @@ static double attr(const char *el, const char *end, const char *name) {
   return v;
 }
 
+// The overlay's own icons, which Mathboard's page doesn't have (Lucide, as in icon-data.h).
+static const struct { const char *name, *svg; } OVERLAY_SVG[] = {
+  { "scissors", "<circle cx=\"6\" cy=\"6\" r=\"3\" /> <path d=\"M8.12 8.12 12 12\" /> <path d=\"M20 4 8.12 15.88\" /> <circle cx=\"6\" cy=\"18\" r=\"3\" /> <path d=\"M14.8 14.8 20 20\" />" },
+  { "check", "<path d=\"M20 6 9 17l-5-5\" />" },
+};
+
 int icon_segments(const char *name, void (*out)(void *, double, double, double, double), void *ctx) {
   const char *svg = NULL;
   for (size_t i = 0; i < sizeof ICON_SVG / sizeof ICON_SVG[0]; i++) if (!strcmp(ICON_SVG[i].name, name)) svg = ICON_SVG[i].svg;
+  for (size_t i = 0; i < sizeof OVERLAY_SVG / sizeof OVERLAY_SVG[0]; i++) if (!strcmp(OVERLAY_SVG[i].name, name)) svg = OVERLAY_SVG[i].svg;
   if (!svg) return 0;
   Path p = { out, ctx, 0, 0, 0, 0 };
   for (const char *el = strchr(svg, '<'); el; el = strchr(el + 1, '<')) {
