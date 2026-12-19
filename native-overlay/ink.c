@@ -15,6 +15,7 @@
 #define SPEED_FOR_MAX_THIN 2
 #define MIN_RADIUS 0.35
 #define SETTLE_MARGIN 30
+#define SETTLE_MS 20 // and, for the fountain pen's smoothing, this much time
 #define NIB_HAIRLINE 0.08
 #define PRE_SIGMA 2.25
 #define K 6          // Math.round(CORNER_SPAN / SPACING)
@@ -192,6 +193,7 @@ static void ints_push(Ints *v, int x) {
 }
 
 struct Fitter {
+  int fountain;
   double err2, minLag, maxLag, cornerTurn;
   InkPts res, sm, out;
   double *turns; int turnsCap; // NAN where not worked out yet
@@ -208,6 +210,7 @@ struct Fitter {
 Fitter *fitter_new(const InkLook *s) {
   init_weights();
   Fitter *f = calloc(1, sizeof *f);
+  f->fountain = ink_fountain(s);
   f->err2 = s->smoothing * s->smoothing;
   f->minLag = fmax(MIN_FREEZE_LAG, s->smoothing * FREEZE_LAG_PER_PX);
   f->maxLag = fmax(f->minLag, fmin(MAX_FREEZE_LAG, s->smoothing * FAR_LAG_PER_PX));
@@ -365,6 +368,83 @@ static void advance(Fitter *f, int final) {
 
 int fitter_frozen(const Fitter *f) { return f->out.n; }
 
+// Reduce shallow bows on short crossbars without rotating them or moving
+// their endpoints. Fade the correction out before any ink becomes permanent.
+#define SHORT_STROKE 128.0
+static void balance_stroke(InkPts *pts) {
+  if (pts->n < 3 || pts->n > 160) return;
+  InkPt *p = pts->p, a = p[0], b = p[pts->n - 1];
+  double d = distp(a, b);
+  if (d < 8 || d >= SHORT_STROKE) return;
+  double nx = (a.y - b.y) / d, ny = (b.x - a.x) / d;
+  double length = 0, bow = 0;
+  for (int i = 1; i < pts->n; i++) {
+    length += distp(p[i-1], p[i]);
+    bow = fmax(bow, fabs((p[i].x-a.x)*nx + (p[i].y-a.y)*ny));
+  }
+  if (length >= SHORT_STROKE || length > d * 1.12) return;
+  double gain = 0.78 * fmin(1, (SHORT_STROKE-length)/36) *
+                fmin(1, fmax(0, (0.125-bow/d)/0.065)) *
+                fmin(1, (1.12-length/d)/0.08);
+  for (int i = 1; i < pts->n-1; i++) {
+    double delta = gain * ((p[i].x-a.x)*nx + (p[i].y-a.y)*ny);
+    p[i].x -= delta*nx;
+    p[i].y -= delta*ny;
+  }
+}
+
+// GoodNotes evens out the hand's wobble along the whole stroke: each point moves to a Gaussian average of
+// the line drawn around the same moment, over this many milliseconds. So quick parts such as loops are evened out
+// over more of their length than slow, careful ones. The window narrows towards the ends so they stay put.
+#define FOUNTAIN_SMOOTH_MS 20.0
+#define FOUNTAIN_SMOOTH_END 3.0 // near an end the window is at most the time to that end over this
+// When along the stroke point i was drawn, in ms from the start, as far as its speeds (px/ms) tell.
+static double *stroke_times(const InkPt *p, int n) {
+  double *t = malloc(sizeof(double) * n);
+  t[0] = 0;
+  for (int i = 1; i < n; i++) t[i] = t[i - 1] + distp(p[i], p[i - 1]) / fmax(0.1, (p[i].v + p[i - 1].v) / 2);
+  return t;
+}
+static void smooth_stroke(InkPts *pts) {
+  int n = pts->n;
+  if (n < 3) return;
+  InkPt *p = pts->p;
+  double *t = stroke_times(p, n);
+  InkPt *q = malloc(sizeof(InkPt) * n);
+  int lo = 0, hi = 0;
+  for (int i = 0; i < n; i++) {
+    double s = fmin(FOUNTAIN_SMOOTH_MS, fmin(t[i], t[n - 1] - t[i]) / FOUNTAIN_SMOOTH_END);
+    q[i] = p[i];
+    if (s < 0.05) continue;
+    double reach = 3 * s, sx = 0, sy = 0, sw = 0;
+    while (t[lo] < t[i] - reach) lo++;
+    if (hi < i) hi = i;
+    while (hi + 1 < n && t[hi + 1] <= t[i] + reach) hi++;
+    for (int j = lo; j <= hi; j++) {
+      double d = (t[j] - t[i]) / s, w = exp(-0.5 * d * d);
+      sx += w * p[j].x; sy += w * p[j].y; sw += w;
+    }
+    q[i].x = sx / sw; q[i].y = sy / sw;
+  }
+  memcpy(p, q, sizeof(InkPt) * n);
+  free(q); free(t);
+}
+
+// GoodNotes leaves out the hand's last moment before the lift, where it is slowing down or slipping: the stroke
+// ends where the pen was this many milliseconds earlier. Strokes too short to spare it keep it.
+#define FOUNTAIN_LIFT_MS 10.0
+static void trim_lift(InkPts *pts) {
+  int n = pts->n;
+  if (n < 3) return;
+  double *t = stroke_times(pts->p, n), cut = t[n - 1] - FOUNTAIN_LIFT_MS;
+  if (t[n - 1] > 3 * FOUNTAIN_LIFT_MS) {
+    int i = 1;
+    while (i < n - 1 && t[i] <= cut) i++;
+    pts->n = i + 1;
+  }
+  free(t);
+}
+
 void fitter_current(Fitter *f, InkPts *pts) {
   int n = f->res.n;
   InkPts *tail = &f->tail;
@@ -384,6 +464,7 @@ void fitter_current(Fitter *f, InkPts *pts) {
   }
   free(bounds);
   if (tail->n) pts_push(pts, tail->p[tail->n - 1]);
+  if (f->fountain) { smooth_stroke(pts); balance_stroke(pts); }
 }
 
 void fitter_finish(Fitter *f, InkPts *out) {
@@ -394,6 +475,7 @@ void fitter_finish(Fitter *f, InkPts *out) {
   pts_push(&f->out, f->sm.p[last]);
   out->n = 0;
   for (int i = 0; i < f->out.n; i++) pts_push(out, f->out.p[i]);
+  if (f->fountain) { trim_lift(out); smooth_stroke(out); balance_stroke(out); }
 }
 
 void ink_points(const InkPt *raw, int n, const InkLook *look, InkPts *out) {
@@ -407,11 +489,40 @@ void ink_points(const InkPt *raw, int n, const InkLook *look, InkPts *out) {
 
 static double taper(double t) { return t >= 1 ? 1 : 0.2 + 0.8 * sin((t > 0 ? t : 0) * M_PI / 2); }
 
+// The fountain pen, matched to GoodNotes' fountain pen (sharp tip, least pressure) by replaying real handwriting
+// written into it with a mouse through our pen and comparing the ink: an evenly bold line that does not follow speed,
+// swelling in from a third of its width where the nib touches down and narrowing back at the lift, along a path
+// smoothed by smooth_stroke. Lengths are in pen widths, so every size looks alike.
+#define FOUNTAIN_ENTRY 0.35     // where the nib touches down the line is this wide, of its full width
+#define FOUNTAIN_ENTRY_LEN 2.0  // ... and reaches full width over this many pen widths
+#define FOUNTAIN_EXIT 0.35      // where it lifts off, this wide
+#define FOUNTAIN_EXIT_LEN 0.8   // ... narrowing over this many pen widths
+#define FOUNTAIN_EASE 0.8       // the shape of both: 1 a quarter sine, lower stays full longer
+static double fountain_ease(double t) { return t >= 1 ? 1 : pow(sin(fmax(0, t) * M_PI / 2), FOUNTAIN_EASE); }
+// How far from a fountain stroke's end its width can still change: the lift-off narrowing.
+static double fountain_exit_len(double size) { return FOUNTAIN_EXIT_LEN * size; }
+static void fountain_radii(int n, const double *along, double size, int live, double *r) {
+  double total = along[n - 1], base = size / 2;
+  // Dots and tiny ticks stay round; the narrowing comes in as the stroke gets longer than the pen is wide.
+  double strength = fmin(1, fmax(0, (total / size - 0.5) / 1.5));
+  double tStart = fmin(FOUNTAIN_ENTRY_LEN * size, total * 0.4);
+  // While the pen is down the ink stays full under it; the end narrows once it lifts.
+  double tEnd = live ? 0 : fmin(fountain_exit_len(size), total * 0.4);
+  for (int i = 0; i < n; i++) {
+    double k = 1;
+    if (tStart > 0) k *= 1 - strength * (1 - FOUNTAIN_ENTRY) * (1 - fountain_ease(along[i] / tStart));
+    if (tEnd > 0) k *= 1 - strength * (1 - FOUNTAIN_EXIT) * (1 - fountain_ease((total - along[i]) / tEnd));
+    r[i] = (float)fmax(MIN_RADIUS, base * k);
+  }
+}
+
+#define TAPER_LIVE 2 // radii's tapers for a stroke still being drawn: no end taper yet
 static double *radii(const InkPt *pts, int n, double size, const InkLook *s, int tapers) {
   double *along = malloc(sizeof(double) * n), *r = malloc(sizeof(double) * n);
   along[0] = 0;
   // Rounded to floats like ink.js's Float32Arrays, so the widths match it exactly.
   for (int i = 1; i < n; i++) along[i] = (float)(along[i - 1] + distp(pts[i], pts[i - 1]));
+  if (tapers && ink_fountain(s)) { fountain_radii(n, along, size, tapers == TAPER_LIVE, r); free(along); return r; }
   double total = along[n - 1];
   double ts = tapers ? s->taperStart : 0, te = tapers ? s->taperEnd : 0;
   double tStart = fmin(ts, total * 0.4), tEnd = fmin(te, total * 0.4), taperSum = ts + te;
@@ -514,14 +625,14 @@ static void nib_raster(const InkPt *pts, int n, const InkLook *s, int from, int 
   free(idx); free(r);
 }
 
-void ink_raster(const InkPt *pts, int n, const InkLook *s, int from, int to, double tolerance, Cover *m, Rect clip) {
+static void raster(const InkPt *pts, int n, const InkLook *s, int from, int to, double tolerance, Cover *m, Rect clip, int tapers) {
   if (s->nib) { nib_raster(pts, n, s, from, to, tolerance, m, clip); return; }
   if (n < 2) {
     if (n && from == 0) mask_disc(m, pts[0].x, pts[0].y, s->size / 2, clip);
     return;
   }
   if (from >= to) return;
-  double *r = radii(pts, n, s->size, s, 1);
+  double *r = radii(pts, n, s->size, s, tapers);
   int lo = from - 1 > 0 ? from - 1 : 0;
   int *idx = malloc(sizeof(int) * (to - lo + 1)), k = kept_points(pts, r, lo, to - 1, tolerance, idx);
   if (k == 1 && idx[0] >= from) mask_disc(m, pts[idx[0]].x, pts[idx[0]].y, r[idx[0]], clip);
@@ -530,6 +641,13 @@ void ink_raster(const InkPt *pts, int n, const InkLook *s, int from, int to, dou
     mask_capsule(m, pts[i].x, pts[i].y, r[i], pts[q].x, pts[q].y, r[q], clip);
   }
   free(idx); free(r);
+}
+
+void ink_raster(const InkPt *pts, int n, const InkLook *s, int from, int to, double tolerance, Cover *m, Rect clip) {
+  raster(pts, n, s, from, to, tolerance, m, clip, 1);
+}
+void ink_raster_live(const InkPt *pts, int n, const InkLook *s, int from, int to, double tolerance, Cover *m, Rect clip) {
+  raster(pts, n, s, from, to, tolerance, m, clip, TAPER_LIVE);
 }
 
 Rect ink_bounds(const InkPt *pts, int n, const InkLook *s) {
@@ -546,13 +664,24 @@ Rect ink_bounds(const InkPt *pts, int n, const InkLook *s) {
 int ink_settled(const InkPt *pts, int n, int frozen, const InkLook *s) {
   int lim = frozen < n - 1 ? frozen : n - 1;
   if (lim <= 0) return 0;
-  if (s->nib || (!s->taperStart && !s->taperEnd)) return lim;
+  if (s->nib || (!ink_fountain(s) && !s->taperStart && !s->taperEnd)) return lim;
   double total = 0;
   for (int i = 1; i < n; i++) total += distp(pts[i], pts[i - 1]);
   double needed = fmax(fmax(s->taperStart / 0.4, s->taperEnd / 0.4), 2 * (s->taperStart + s->taperEnd));
+  double endLen = s->taperEnd;
+  if (ink_fountain(s)) { // its widths only depend on the length so far until the entry's done, and on the exit's
+    endLen = fountain_exit_len(s->size);
+    // ... and balance_stroke may still straighten anything shorter than SHORT_STROKE.
+    needed = fmax(fmax(FOUNTAIN_ENTRY_LEN * s->size, endLen) / 0.4, SHORT_STROKE + SETTLE_MARGIN);
+  }
   if (total < needed) return 0;
-  double limit = total - s->taperEnd - SETTLE_MARGIN, along = 0;
+  double limit = total - endLen - SETTLE_MARGIN, along = 0;
   int k = 0;
   while (k < lim && along <= limit) { k++; along += k < n ? distp(pts[k], pts[k - 1]) : 0; }
+  if (ink_fountain(s)) { // smooth_stroke still moves points within 3 of its windows of the line not yet frozen
+    double *t = stroke_times(pts, n);
+    while (k > 0 && t[k] > t[lim] - 3 * FOUNTAIN_SMOOTH_MS - SETTLE_MS) k--;
+    free(t);
+  }
   return k;
 }

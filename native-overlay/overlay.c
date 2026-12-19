@@ -81,9 +81,22 @@ static Pen pens[3] = {
   [NIB] = { { 12, 14, 4, 80, 0, 3, 6, 1, 40, 0 }, 0, 0x1f2328, INK_COLORS },
   [HIGHLIGHTER] = { { 22, 10, 6, 180, 0, 0, 0, 1, 75, 0.16 }, 1, 0xffd400, HL_COLORS, 0 },
 };
+// The first tool has two independent looks, sharing only the selected ink colour.
+// Fountain stabilisation is a percentage, not the marker's string length in pixels.
+static const InkLook fountain_default = { 13, 4, 1.35, 96, 0, 0, 0, 0, 0, 1 }; // nibEdge > 0 marks it a fountain pen (ink.c: fountain_radii)
+static InkLook alternate;
+static int fountain;
+static void swap_pen_style(void) {
+  InkLook previous = pens[MARKER].look;
+  pens[MARKER].look = alternate;
+  alternate = previous;
+  fountain = !fountain;
+}
+
 static Pen pen_defaults[3]; // as above, for "Reset this pen"
 // The pen panel's settings (app.js: THICKNESS_PRESETS, SLIDERS, SHARP_ENDS)
-static const double THICKNESS[3][3] = { { 5, 12, 20 }, { 6, 12, 18 }, { 12, 22, 32 } };
+static const double THICKNESS[4][3] = { { 5, 12, 20 }, { 6, 12, 18 }, { 12, 22, 32 }, { 6, 13, 18 } };
+static double preset(int tool, int index) { return THICKNESS[tool == MARKER && fountain ? 3 : tool][index]; }
 #define SHARP_ENDS 40 // the taper "Sharp ends" turns on, for pens with none by default
 
 // ---- State ----
@@ -250,16 +263,17 @@ static double ease(Ease e, double x) {
 }
 
 typedef struct { double *v, from, to, t0, dur; Ease e; void (*done)(void); int on; } Anim;
-#define NANIM 32
+#define NANIM 48
+static int reduced_motion;
 static Anim anims[NANIM];
 
 // Animate *v to `to` after `delay` ms over `dur` ms, replacing any animation of *v; done() runs at the end.
 static void animate(double *v, double to, double dur, double delay, Ease e, void (*done)(void)) {
+  if (reduced_motion) { dur = 0; delay = 0; } // finish on tick so window updates still run
   Anim *slot = NULL;
   for (int i = 0; i < NANIM; i++) if (anims[i].on && anims[i].v == v) slot = &anims[i];
   for (int i = 0; i < NANIM && !slot; i++) if (!anims[i].on) slot = &anims[i];
-  if (!slot || (dur <= 0 && delay <= 0)) { // no room (or no time): jump to the end
-    if (slot) slot->on = 0;
+  if (!slot) { // no room: jump to the end
     *v = to;
     if (done) done();
     return;
@@ -455,10 +469,41 @@ static double string_length(void) {
   return S.g.string_len;
 }
 
+// A short time-based filter suppresses tiny movements. Limit the spatial lag
+// even on a fast flick, and reduce it further when reversing direction.
+static void fountain_move(double t, double dt) {
+  double amount = S.g.pen->look.stabilizer / 100;
+  double dx = S.g.cx - S.g.bx, dy = S.g.cy - S.g.by;
+  double lag = 1 + 18 * amount;
+  double tau = 90 * amount;
+  if (S.g.nhist >= 3) {
+    P2 a = S.g.hist[S.g.nhist - 3], b = S.g.hist[S.g.nhist - 2];
+    if ((b.x - a.x) * (S.g.cx - b.x) + (b.y - a.y) * (S.g.cy - b.y) < 0)
+      lag *= 0.35;
+  }
+  double residual = tau > 0 ? exp(-fmax(1, dt) / tau) : 0;
+  double d = hypot(dx, dy);
+  if (d > lag) residual = fmin(residual, lag / d);
+  S.g.bx = S.g.cx - residual * dx;
+  S.g.by = S.g.cy - residual * dy;
+  emit(t);
+}
+
+// The brush heads for the place the pointer was a string's length ago along its own path, not straight for the
+// pointer: so it goes round a sharp turn (the top of an m, a cusp) instead of cutting across it. It moves only
+// once that place is PATH_SLACK away (or the string's length, if shorter), which keeps small tremors out of the line.
+#define PATH_SLACK 3
 static void pull(double t) {
-  double dx = S.g.cx - S.g.bx, dy = S.g.cy - S.g.by, d = hypot(dx, dy), len = string_length();
-  if (d <= len) return;
-  double k = (d - len) / d;
+  double len = string_length(), tx = S.g.cx, ty = S.g.cy, rem = len;
+  const P2 *H = S.g.hist;
+  for (int i = S.g.nhist - 1; i > 0 && rem > 0; i--) {
+    double seg = hypot(H[i].x - H[i - 1].x, H[i].y - H[i - 1].y);
+    if (seg >= rem) { double f = rem / seg; tx = H[i].x + (H[i - 1].x - H[i].x) * f; ty = H[i].y + (H[i - 1].y - H[i].y) * f; break; }
+    rem -= seg; tx = H[i - 1].x; ty = H[i - 1].y;
+  }
+  double dx = tx - S.g.bx, dy = ty - S.g.by, d = hypot(dx, dy), slack = fmin(PATH_SLACK, len); // no string: no lag
+  if (d <= slack) return;
+  double k = (d - slack) / d;
   S.g.bx += dx * k; S.g.by += dy * k;
   emit(t);
 }
@@ -571,6 +616,15 @@ static void erase_at(double x, double y) {
 
 static void finish_stroke(void);
 
+// MATHBOARD_RECORD=file: each stroke's pointer events (B/M: time x y) and the points it gave the ink (P: x y speed),
+// for replaying real handwriting offline while working on how ink looks.
+static FILE *recording(void) {
+  static FILE *f;
+  static int tried;
+  if (!tried) { tried = 1; const char *p = getenv("MATHBOARD_RECORD"); if (p) f = fopen(p, "a"); }
+  return f;
+}
+
 static void set_snapped(int on) { S.g.snapped = on; S.g.snap_changed = 1; }
 
 // A straight line from where the stroke began (Shift, as in Mathboard's straighten).
@@ -588,6 +642,7 @@ static void start_gesture(double x, double y, double t, int erase, int touch, lo
   if (erase) { S.erasing = (Op){ NULL, 0, 0 }; S.erased_cap = 0; erase_at(x, y); return; }
   S.g.pen = &pens[S.tool];
   S.g.fitter = fitter_new(&S.g.pen->look);
+  if (recording()) { const InkLook *l = &S.g.pen->look; fprintf(recording(), "S %d %g %g %g %g %g %g %g %d %g %g\nB %.3f %.3f %.3f\n", S.tool, l->size, l->stabilizer, l->smoothing, l->cornerAngle, l->thinning, l->taperStart, l->taperEnd, l->nib, l->nibAngle, l->nibEdge, t, x, y); }
   S.g.hist[S.g.nhist++] = (P2){ x, y };
   S.g.start_x = S.g.still_x = x; S.g.start_y = S.g.still_y = y; S.g.still_t = t;
   S.tip_box = S.live_box = (Rect){ 0, 0, 0, 0 };
@@ -596,8 +651,10 @@ static void start_gesture(double x, double y, double t, int erase, int touch, lo
 }
 
 static void move_gesture(double x, double y, double t, int shift) {
+  double dt = t - S.g.last_move_t;
   if (S.g.erase) { erase_at(x, y); return; }
   if (S.g.finishing) return;
+  if (recording()) fprintf(recording(), "M %.3f %.3f %.3f\n", t, x, y);
   S.g.cx = x; S.g.cy = y;
   if (S.g.nhist == CURSOR_HISTORY) { memmove(S.g.hist, S.g.hist + 1, sizeof(P2) * (CURSOR_HISTORY - 1)); S.g.nhist--; }
   S.g.hist[S.g.nhist++] = (P2){ x, y };
@@ -613,7 +670,8 @@ static void move_gesture(double x, double y, double t, int shift) {
   } else if (S.g.snapped && hypot(x - S.g.snap_x, y - S.g.snap_y) > SNAP_CANCEL_PX) {
     set_snapped(0);
   }
-  pull(t);
+  if (ink_fountain(&S.g.pen->look)) fountain_move(t, dt);
+  else pull(t);
 }
 
 // How far the stroke has gone so far.
@@ -640,7 +698,7 @@ static void update_marks(double now) {
   const InkLook *look = &S.g.pen->look;
   double k = (now - S.g.still_t) / SNAP_HOLD_MS;
   int ring = !S.g.finishing && !S.g.snapped && !S.g.snap_tried && !S.g.too_long && k >= HOLD_RING_DELAY && k < 1;
-  int string = S.show_string && look->stabilizer > 0 && !S.g.finishing && !S.g.snapped;
+  int string = !ink_fountain(look) && S.show_string && look->stabilizer > 0 && !S.g.finishing && !S.g.snapped;
   if (!ring && !S.g.ring_shown && !S.g.changed && !S.g.snap_changed) return; // nothing moved
   Rect box = { 0, 0, 0, 0 };
   if (string) box = rect_around(fmin(S.g.bx, S.g.cx), fmin(S.g.by, S.g.cy), fmax(S.g.bx, S.g.cx), fmax(S.g.by, S.g.cy), 5);
@@ -696,7 +754,7 @@ static void update_live(void) {
     if (settled > S.g.upto) { // kept even while a shape shows instead, in case it's undone
       int lo = S.g.upto > 0 ? S.g.upto - 1 : 0;
       Rect b = ink_bounds(p + lo, settled - lo, look);
-      ink_raster(p, n, look, S.g.upto, settled, INK_OUTLINE_TOLERANCE, &S.live, full_rect());
+      ink_raster_live(p, n, look, S.g.upto, settled, INK_OUTLINE_TOLERANCE, &S.live, full_rect());
       if (!S.g.snapped) mark(b);
       S.live_box = rect_union(S.live_box, b);
       S.g.upto = settled;
@@ -710,7 +768,7 @@ static void update_live(void) {
     } else {
       int lo = S.g.upto > 0 ? S.g.upto - 1 : 0;
       S.tip_box = n > lo ? ink_bounds(p + lo, n - lo, look) : (Rect){ 0, 0, 0, 0 };
-      ink_raster(p, n, look, S.g.upto, n, INK_OUTLINE_TOLERANCE, &S.tip, full_rect());
+      ink_raster_live(p, n, look, S.g.upto, n, INK_OUTLINE_TOLERANCE, &S.tip, full_rect());
     }
     mark(S.tip_box); S.live_box = rect_union(S.live_box, S.tip_box);
     if (S.g.snapped != S.g.snap_shown) { mark(S.live_box); S.g.snap_shown = S.g.snapped; } // the ink hides or comes back
@@ -734,6 +792,11 @@ static void keep_stroke(int id) {
 
 // The stroke is done: fit it once more, keep it, and draw it for good.
 static void finish_stroke(void) {
+  if (recording()) {
+    for (int i = 0; i < S.g.raw.n; i++) fprintf(recording(), "P %g %g %g\n", S.g.raw.p[i].x, S.g.raw.p[i].y, S.g.raw.p[i].v);
+    fputs("E\n", recording());
+    fflush(recording());
+  }
   InkPts final = { 0 };
   fitter_finish(S.g.fitter, &final);
   fitter_free(S.g.fitter);
@@ -768,6 +831,11 @@ static void end_gesture(void) {
     if (hypot(b.x - a.x, b.y - a.y) < 1) set_snapped(0);
   }
   if (S.g.snapped) finish_shape();
+  else if (ink_fountain(&S.g.pen->look)) {
+    S.g.bx = S.g.cx; S.g.by = S.g.cy;
+    emit(S.g.last_move_t);
+    finish_stroke();
+  }
   else if (catch_up_plan()) { S.g.finishing = 1; S.g.changed = 1; set_fx_box((Rect){ 0, 0, 0, 0 }); }
   else finish_stroke();
 }
@@ -802,17 +870,18 @@ enum { R_GRIP, R_MARKER, R_NIB, R_HL, R_ERASER, R_SEP1, R_C0, R_C1, R_C2, R_C3, 
 #define SWATCH_H px(34)    // a colour, 32 x 34 round an 18px disc
 #define SEP_H px(9)        // a line across, 4px clear above and below
 #define GRIP_H px(14)      // the dots to drag by
-#define RADIUS px(10)      // the bar's corners
-#define CELL_RADIUS (8 * UI) // a button's
+#define RADIUS px(15)      // the bar's corners
+#define CELL_RADIUS (10 * UI) // a button's
 #define SHADOW px(36)    // room round the bar for its shadow, when the window can be see-through
 #define SAVED_MENU "menu-position"
 // --bar, --bar-on, --bar-tool and --bar-fg; the others are black at some alpha: --bar-icon, --bar-faint,
 // --bar-hover, --bar-dim, --bar-ring and --bar-sep.
-#define BAR 0xf3f1edu
-#define BAR_ON 0xe2dfdau
-#define BAR_TOOL 0x9fd3deu
-#define BAR_FG 0x111111u
-enum { ICON_A = 184, FAINT_A = 64, HOVER_A = 15, DIM_A = 128, RING_A = 77, SEP_A = 31 };
+#define BAR 0xf8fafbu
+#define BAR_ON 0xdcefedu
+#define BAR_TOOL 0x9ce5d6u
+#define BAR_FG 0x132f38u
+#define ACCENT 0x08796eu
+enum { ICON_A = 184, FAINT_A = 64, HOVER_A = 15, DIM_A = 100, RING_A = 48, SEP_A = 24 };
 // Hovering fades a button's tint in and out (.icon-btn and .tool: 0.12s ease; .swatch: 0.15s ease-out).
 static const Ease EASE_CSS = { 0.25, 0.1, 0.25, 1 }, EASE_OUT_CSS = { 0, 0, 0.58, 1 };
 
@@ -824,9 +893,10 @@ static struct {
   uint32_t *deco;        // pre-drawn marks in their own colours (dots, lines, colours)
   Cover cov, glyph;      // a scratch mask; the icons, coloured as they're shown
   double fold, rows_a, sel_x, sel_y; // animated: 0 full .. 1 folded; fading rows; the selected pen's highlight
+  double tap; int tapped;
   double hover[NROWS];   // animated: how lit up each button is by the pointer
   int hovered;           // the button under the pointer, or -1
-  int dirty, band_y0, band_y1, key[10], shown_h; // dirty: repaint it all; band: repaint just these rows
+  int dirty, band_y0, band_y1, key[11], shown_h; // dirty: repaint it all; band: repaint just these rows
   // dragging and throwing
   int dragging, drag_touch; long drag_id; double drag_sx, drag_sy; int drag_mx, drag_my;
   struct { double x, y, t; } track[32]; int ntrack;
@@ -847,17 +917,19 @@ static struct {
 #define INK 0x14161eu // rgba(20, 22, 30) at: --line .08, --hover .045, --selected .08, --track .14
 enum { LINE_A = 20, PHOVER_A = 11, SELECTED_A = 20, TRACK_A = 36 };
 enum { W_THICK, W_SLIDER, W_CHECK, W_SIZE, W_RESET };
-enum { SL_SIZE, SL_STAB, SL_NIB, SL_ERASER };
-enum { CK_SHARP, CK_STRING, CK_STRAIGHT, CK_ERASE_HL, CK_FILL };
+enum { SL_SIZE, SL_STAB, SL_NIB, SL_ERASER, SL_FOUNTAIN };
+enum { CK_SHARP, CK_STRING, CK_STRAIGHT, CK_ERASE_HL, CK_FILL, CK_FOUNTAIN, CK_COUNT };
+static double switch_offset[CK_COUNT];
 static const int MENU_SIZES[] = { 100, 125, 150, 200 };
 // Words in English and Turkish (TR: the system's language is Turkish), as { English, Turkish }.
 static const char *TOOL_TITLES[][2] = { { "Marker", "Kalem" }, { "Calligraphy nib", "Hat kalemi" }, { "Highlighter", "Fosforlu kalem" }, { "Eraser", "Silgi" } };
 static const struct { const char *label[2], *unit; double min, max, step; } SLIDER[] = {
+  [SL_FOUNTAIN] = { { "Stroke stabilisation", "Çizgi düzeltme" }, "%", 0, 100, 1 },
   [SL_SIZE] = { { "Thickness", "Kalınlık" }, " px", 1, 40, 0.5 }, [SL_STAB] = { { "Stabiliser", "Titreme düzeltme" }, " px", 0, 60, 1 },
   [SL_NIB] = { { "Nib angle", "Uç açısı" }, "°", 0, 175, 5 }, [SL_ERASER] = { { "Size", "Boyut" }, " px", 3, 40, 1 }, // the eraser's radius, shown across
 };
 static const char *CHECK_LABEL[][2] = { { "Sharp ends", "Sivri uçlar" }, { "Show stabiliser string", "Düzeltme ipini göster" },
-  { "Straight lines", "Düz çizgiler" }, { "Erase highlighter only", "Yalnızca fosforluyu sil" }, { "Fill closed shapes", "Kapalı şekilleri doldur" } };
+  { "Straight lines", "Düz çizgiler" }, { "Erase highlighter only", "Yalnızca fosforluyu sil" }, { "Fill closed shapes", "Kapalı şekilleri doldur" }, { "Fountain pen", "Dolma kalem" } };
 
 typedef struct { int kind, key; double x, y, w, h; } Widget; // where, in CSS px from the panel's top left
 static struct {
@@ -961,28 +1033,27 @@ static void cov_blend(uint32_t *dst, Cover *m, Rect r, uint32_t color, unsigned 
 
 // Draws row r's marks into box c: the icon into `glyph`, everything with a colour of its own into `deco`.
 static void draw_row(int r, uint32_t *deco, Cover *glyph, Rect c) {
-  static const char *ICON[NROWS] = { [R_MARKER] = "pen", [R_NIB] = "pen-tool", [R_HL] = "highlighter", [R_ERASER] = "eraser",
+  static const char *ICON[NROWS] = { [R_MARKER] = "pen", [R_NIB] = "chisel", [R_HL] = "highlighter", [R_ERASER] = "eraser",
     [R_UNDO] = "undo-2", [R_REDO] = "redo-2", [R_PAPER] = "grip", [R_CLEAR] = "trash-2", [R_SETTINGS] = "sliders-horizontal", [R_SNIP] = "scissors", [R_HIDE] = "mouse-pointer-2", [R_CLOSE] = "x" };
   float cx = (c.x0 + c.x1) / 2.0f, cy = (c.y0 + c.y1) / 2.0f;
-  if (r == R_GRIP) { // .grip: dots 7px apart, centred, cut off at the edges (radial-gradient, 1.3px solid to 1.8px)
-    for (int y = c.y0; y < c.y1; y++) for (int x = c.x0; x < c.x1; x++) {
-      float k = (float)UI, dx = fmodf(fabsf(x + 0.5f - cx), 7 * k), dy = fmodf(fabsf(y + 0.5f - cy), 7 * k);
-      float d = hypotf(fminf(dx, 7 * k - dx), fminf(dy, 7 * k - dy)), a = fminf(1, fmaxf(0, (1.8f * k - d) / (0.5f * k)));
-      if (a > 0) deco[(size_t)y * M.ww + x] = premul(0, (unsigned)lroundf(a * DIM_A));
+  if (r == R_GRIP) {
+    for (int i = -2; i <= 2; i++) {
+      mask_disc(&M.cov, cx + i * 6 * UI, cy, 1.45 * UI, c);
+      fill_cov(deco, c, BAR_FG, DIM_A);
     }
   } else if (is_sep(r)) {
     for (int y = c.y0 + px(4); y < c.y0 + px(4) + (px(1) > 0 ? px(1) : 1); y++)
-      for (int x = c.x0; x < c.x1; x++) deco[(size_t)y * M.ww + x] = premul(0, SEP_A);
+      for (int x = c.x0 + px(5); x < c.x1 - px(5); x++) deco[(size_t)y * M.ww + x] = premul(0, SEP_A);
   } else if (is_swatch(r)) {
     if (S.tool >= ERASER) return;
     uint32_t col = pens[S.tool].colors[r - R_C0];
     float k = (float)UI;
-    if (row_on(r)) { mask_disc(&M.cov, cx, cy, 13 * k, c); fill_cov(deco, c, BAR_FG, 255); mask_disc(&M.cov, cx, cy, 11 * k, c); fill_cov(deco, c, BAR_ON, 255); }
+    if (row_on(r)) { mask_disc(&M.cov, cx, cy, 13 * k, c); fill_cov(deco, c, ACCENT, 255); mask_disc(&M.cov, cx, cy, 11 * k, c); fill_cov(deco, c, BAR, 255); }
     mask_disc(&M.cov, cx, cy, 9 * k, c); fill_cov(deco, c, col, 255);
     mask_ring(&M.cov, cx, cy, 7.5f * k, 9 * k, c); fill_cov(deco, c, 0, RING_A);
   } else if (ICON[r]) {
     float k = (float)UI, top = c.y0 + (c.y1 - c.y0 - 20 * k) / 2.0f - (is_pen(r) ? 2 * k : 0); // a pen's icon sits 2px up, over its colour
-    icon_stroke(glyph, ICON[r], cx - 10 * k, top, 20 * k, 1.75f, c);
+    icon_stroke(glyph, r == R_MARKER && fountain ? "pen-tool" : ICON[r], cx - 10 * k, top, 20 * k, 1.75f, c);
     if (is_pen(r) && r != R_ERASER) { // .tool::after: the pen's colour, 12 x 3 and 4px from the bottom, with a ring
       float y1 = c.y1 - 4 * k, y0 = y1 - 3 * k;
       mask_roundrect(&M.cov, cx - 7 * k, y0 - k, cx + 7 * k, y1 + k, 2.5f * k, c); fill_cov(deco, c, 0, RING_A);
@@ -1026,7 +1097,7 @@ static void blur(float *a, int w, int h, double sigma) {
 }
 
 // The bar at full height, with its shadow when the window can be see-through
-// (box-shadow: 0 2px 6px rgba(0,0,0,.3), 0 8px 24px rgba(0,0,0,.35)). Drawn once for each layout.
+// (box-shadow: 0 2px 6px rgba(16,38,53,.16), 0 8px 24px rgba(16,38,53,.22)). Drawn once for each layout.
 static void render_bar(void) {
   int which = S.tool == ERASER;
   if (!M.bgs[which]) {
@@ -1042,8 +1113,8 @@ static void render_bar(void) {
       for (size_t i = 0; i < n; i++) { far[i] = M.cov.px[i] / 255.0f; M.cov.px[i] = 0; }
       blur(near, M.ww, M.wh, 3 * UI); blur(far, M.ww, M.wh, 12 * UI);
       for (size_t i = 0; i < n; i++) {
-        float a = 0.3f * near[i], b = 0.35f * far[i];
-        bg[i] = premul(0, (unsigned)lroundf(fminf(1, a + b * (1 - a)) * 255));
+        float a = 0.16f * near[i], b = 0.22f * far[i];
+        bg[i] = premul(0x102635, (unsigned)lroundf(fminf(1, a + b * (1 - a)) * 255));
       }
       free(near); free(far);
     }
@@ -1064,7 +1135,7 @@ static void mark_menu_row(int r) {
 
 // Pre-draws the icons, when what they show has changed.
 static void render_icons(void) {
-  int key[10] = { S.tool, S.paper, S.nops - S.undone > 0, S.undone > 0, (int)pens[0].color, (int)pens[1].color, (int)pens[2].color, panel_is_open(), px(100), Z.view != NULL };
+  int key[11] = { S.tool, S.paper, S.nops - S.undone > 0, S.undone > 0, (int)pens[0].color, (int)pens[1].color, (int)pens[2].color, panel_is_open(), px(100), Z.view != NULL, fountain };
   if (!memcmp(key, M.key, sizeof key)) return;
   int relayout = key[0] != M.key[0] && (key[0] == ERASER || M.key[0] == ERASER || M.key[0] < 0);
   memcpy(M.key, key, sizeof key);
@@ -1105,8 +1176,13 @@ static void paint_row(int r, Rect c, Rect clip, unsigned a, const uint32_t *deco
   int armed = r == R_CLOSE && S.close_armed > 0; // pressed once: red, waiting for the second press
   // background: --bar-on while on, the hover tint otherwise (none on the current pen: its highlight is under it)
   if (armed) { mask_roundrect(&M.cov, c.x0, c.y0, c.x1, c.y1, CELL_RADIUS, clip); fill_cov(M.px, clip, 0xd1361d, a); }
-  else if (row_on(r)) { mask_roundrect(&M.cov, c.x0, c.y0, c.x1, c.y1, CELL_RADIUS, clip); fill_cov(M.px, clip, BAR_ON, a); }
+  else if (row_on(r) && !is_swatch(r)) { mask_roundrect(&M.cov, c.x0, c.y0, c.x1, c.y1, CELL_RADIUS, clip); fill_cov(M.px, clip, BAR_ON, a); }
   else if (hov && !row_selected(r)) { mask_roundrect(&M.cov, c.x0, c.y0, c.x1, c.y1, CELL_RADIUS, clip); fill_cov(M.px, clip, 0, HOVER_A * hov / 255 * a / 255); }
+  if (r == M.tapped && M.tap > 0 && !armed) {
+    float inset = 3 * UI * (1 - M.tap);
+    mask_roundrect(&M.cov, c.x0 + inset, c.y0 + inset, c.x1 - inset, c.y1 - inset, CELL_RADIUS, clip);
+    fill_cov(M.px, clip, ACCENT, (unsigned)(a * 0.23 * M.tap));
+  }
   // the icon: --bar-icon, or --bar-fg when hovered, on or the current pen (as long as the full menu shows); --bar-faint when disabled
   unsigned lit = row_on(r) ? 255 : hov;
   if (row_selected(r) && M.rows_a * 255 > lit) lit = (unsigned)lround(M.rows_a * 255);
@@ -1118,7 +1194,7 @@ static void paint_row(int r, Rect c, Rect clip, unsigned a, const uint32_t *deco
     for (int x = clip.x0; x < clip.x1; x++) {
       if (s[x]) d[x] = over(a == 255 ? s[x] : scale(s[x], a), d[x]);
       if (g[x]) {
-        uint32_t ic = armed ? premul(0xffffff, g[x]) : mix(premul(0, g[x] * base / 255), premul(BAR_FG, g[x]), lit);
+        uint32_t ic = armed ? premul(0xffffff, g[x]) : mix(premul(BAR_FG, g[x] * base / 255), premul(BAR_FG, g[x]), lit);
         d[x] = over(a == 255 ? ic : scale(ic, a), d[x]);
       }
     }
@@ -1158,7 +1234,9 @@ static void paint_menu(void) {
   }
   for (int r = 0; r < NROWS; r++) {
     if (!M.row_h[r]) continue;
-    unsigned a = row_in_short(r) ? 255 : rows;
+    // Reveal pairs together, with a short lead for the colours nearest the pens.
+    double lag = reduced_motion ? 0 : 0.24 * M.row_y[r] / M.full_h;
+    unsigned a = row_in_short(r) ? 255 : (unsigned)lround(255 * fmax(0, (M.rows_a - lag) / (1 - lag)));
     if (!a) continue;
     if (row_at_bottom(r)) paint_row(r, row_shown(r, h), bar, a, M.deco, &M.glyph, dy);
     else paint_row(r, row_rect(r), row_in_short(r) ? bar : mid, a, M.deco, &M.glyph, 0);
@@ -1192,6 +1270,7 @@ static struct {
 
 // What each button is called, as { English, Turkish }, with its key.
 static const char *row_name(int r) {
+  if (r == R_MARKER && fountain) return L("Fountain pen", "Dolma kalem");
   static const char *N[NROWS][2] = {
     // no keys named: the classrooms it's for have no keyboard (the keys still work where there is one)
     [R_MARKER] = { "Marker", "Kalem" }, [R_NIB] = { "Calligraphy nib", "Hat kalemi" },
@@ -1376,11 +1455,13 @@ static void save_settings(void) {
   if (!f) return;
   fprintf(f, "tool=%s\npaper=%d\n", TOOL_NAMES[S.tool], S.paper);
   for (int i = 0; i < 3; i++) {
-    const InkLook *l = &pens[i].look;
+    const InkLook *l = i == MARKER && fountain ? &alternate : &pens[i].look;
     fprintf(f, "%s-color=#%06x\n%s-size=%g\n%s-stabiliser=%g\n", TOOL_NAMES[i], (unsigned)pens[i].color, TOOL_NAMES[i], l->size, TOOL_NAMES[i], l->stabilizer);
     if (l->nib) fprintf(f, "%s-nib-angle=%g\n", TOOL_NAMES[i], l->nibAngle);
     if (i == MARKER) fprintf(f, "marker-sharp-ends=%d\n", l->taperStart > 0 || l->taperEnd > 0);
   }
+  const InkLook *fp = fountain ? &pens[MARKER].look : &alternate;
+  fprintf(f, "pen-icons=2\nfountain=%d\nfountain-size=%g\nfountain-stabilisation=%g\n", fountain, fp->size, fp->stabilizer);
   fprintf(f, "fill-shapes=%d\n", S.fill);
   fprintf(f, "highlighter-straight=%d\nshow-string=%d\neraser-size=%g\nerase-highlighter-only=%d\nmenu-size=%d\n",
           pens[HIGHLIGHTER].straight, S.show_string, S.eraser_r * 2, S.erase_hl_only, (int)lround(UI * 100));
@@ -1412,16 +1493,22 @@ static int parse_number(const char *s, double lo, double hi, double *out) {
 
 // Reads what save_settings wrote; anything missing, unknown or malformed keeps its default.
 static void load_settings(void) {
+  int use_fountain = 1, old_icons = 1, had_fountain = 0;
+  alternate = fountain_default;
   char path[600], line[128];
   config_path(path, sizeof path, SAVED_SETTINGS);
   FILE *f = fopen(path, "r");
-  if (!f) { first_run = 1; return; }
+  if (!f) { first_run = 1; swap_pen_style(); return; }
   while (fgets(line, sizeof line, f)) {
     char *v = strchr(line, '=');
     if (!v) continue;
     *v++ = 0;
     v[strcspn(v, "\r\n")] = 0;
     if (!strcmp(line, "tool")) { for (int i = 0; i < 4; i++) if (!strcmp(v, TOOL_NAMES[i])) S.tool = i; }
+    else if (!strcmp(line, "pen-icons")) old_icons = 0;
+    else if (!strcmp(line, "fountain")) { had_fountain = 1; use_fountain = strcmp(v, "0") != 0; }
+    else if (!strcmp(line, "fountain-size")) { double d; if (parse_number(v, 1, 40, &d)) alternate.size = d; }
+    else if (!strcmp(line, "fountain-stabilisation")) { double d; if (parse_number(v, 0, 100, &d)) alternate.stabilizer = d; }
     else if (!strcmp(line, "paper")) { if (!strcmp(v, "0") || !strcmp(v, "1")) S.paper = v[0] == '1'; }
     else if (!strcmp(line, "fill-shapes")) { if (!strcmp(v, "0") || !strcmp(v, "1")) S.fill = v[0] == '1'; }
     else if (!strcmp(line, "show-string")) { if (!strcmp(v, "0") || !strcmp(v, "1")) S.show_string = v[0] == '1'; }
@@ -1447,6 +1534,14 @@ static void load_settings(void) {
     }
   }
   fclose(f);
+  // The old fountain icon selected the broad nib. Follow that icon once
+  // when upgrading from the first fountain build, keeping the ink colour.
+  if (old_icons && had_fountain && use_fountain && S.tool == NIB) {
+    S.tool = MARKER;
+    pens[MARKER].color = pens[NIB].color;
+    if (alternate.size == 8) alternate.size = fountain_default.size;
+  }
+  if (use_fountain) swap_pen_style();
 }
 
 // The board goes to the monitor the menu was put down on, with the ink as it was.
@@ -1622,7 +1717,7 @@ static void set_drawing(int on) {
     else XSetInputFocus(S.dpy, S.win, RevertToParent, CurrentTime);
     animate(&S.board_opacity, 1, 220, 0, EASE_OUT, NULL);
     animate(&M.fold, 0, 280, 0, EASE_OUT, NULL);
-    animate(&M.rows_a, 1, 200, 60, EASE_OUT, NULL);
+    animate(&M.rows_a, 1, 230, 35, EASE_OUT_CSS, NULL);
   } else {
     animate(&S.board_opacity, S.compositor ? 0 : 1, 180, 0, EASE_IN_CSS, NULL);
     animate(&M.rows_a, 0, 140, 0, EASE_IN, NULL);
@@ -1695,6 +1790,11 @@ static void menu_press(double wx, double wy, double rx, double ry, double t, int
   if (r != R_CLOSE) arm_close(0); // anything else: Close isn't waiting any more
   tip_hide(); B.row = -1;          // and a name that showed goes until the pointer rests on a button again
   if (r < 0) return;
+  if (!reduced_motion && row_hoverable(r) && (button == 1 || (button == 3 && is_pen(r)))) {
+    if (M.tap > 0) mark_menu_row(M.tapped);
+    M.tapped = r; M.tap = 1;
+    animate(&M.tap, 0, 240, 0, EASE_OUT_CSS, NULL);
+  }
   int full = S.drawing && M.fold < 0.5;
   if (is_pen(r) && full && (button == 3 || (button == 1 && r - R_MARKER == S.tool))) {
     // a pen's settings: right-click it, or click it again once it's chosen (as in Mathboard)
@@ -2519,9 +2619,10 @@ static void set_board_opacity(void);
 static void set_ui_scale(double s);
 
 static double *slider_value(int key) {
-  return key == SL_ERASER ? &S.eraser_r : key == SL_SIZE ? &pens[P.tool].look.size : key == SL_STAB ? &pens[P.tool].look.stabilizer : &pens[P.tool].look.nibAngle;
+  return key == SL_ERASER ? &S.eraser_r : key == SL_SIZE ? &pens[P.tool].look.size : (key == SL_STAB || key == SL_FOUNTAIN) ? &pens[P.tool].look.stabilizer : &pens[P.tool].look.nibAngle;
 }
 static int check_on(int key) {
+  if (key == CK_FOUNTAIN) return fountain;
   return key == CK_SHARP ? pens[MARKER].look.taperStart > 0 || pens[MARKER].look.taperEnd > 0
        : key == CK_STRING ? S.show_string : key == CK_STRAIGHT ? pens[HIGHLIGHTER].straight : key == CK_FILL ? S.fill : S.erase_hl_only;
 }
@@ -2540,12 +2641,13 @@ static void panel_layout(void) {
     y += 44;
   }
   int sliders[3], ns = 0;
-  if (pen) { sliders[ns++] = SL_SIZE; sliders[ns++] = SL_STAB; if (pens[t].look.nib) sliders[ns++] = SL_NIB; }
+  if (pen) { sliders[ns++] = SL_SIZE; sliders[ns++] = t == MARKER && fountain ? SL_FOUNTAIN : SL_STAB; if (pens[t].look.nib) sliders[ns++] = SL_NIB; }
   else sliders[ns++] = SL_ERASER;
   for (int i = 0; i < ns; i++) { add_widget(W_SLIDER, sliders[i], 15, y + 29.1, 260, 18); y += 54.4; }
   int checks[4], nc = 0;
-  if (t == MARKER) checks[nc++] = CK_SHARP;
-  if (pen) checks[nc++] = CK_STRING;
+  if (t == MARKER) checks[nc++] = CK_FOUNTAIN;
+  if (t == MARKER && !fountain) checks[nc++] = CK_SHARP;
+  if (pen && !(t == MARKER && fountain)) checks[nc++] = CK_STRING;
   if (t == HIGHLIGHTER) checks[nc++] = CK_STRAIGHT;
   if (pen) checks[nc++] = CK_FILL; // Fill shapes (S), for every pen
   if (!pen) checks[nc++] = CK_ERASE_HL;
@@ -2636,24 +2738,24 @@ static void panel_paint(void) {
   memcpy(P.px, P.bg, (size_t)P.ww * P.wh * 4);
   int t = P.tool;
   // heading: the tool's icon in a tinted square, in its colour (.panel-icon), and its name
-  static const char *ICONS[] = { "pen", "pen-tool", "highlighter", "eraser" };
-  panel_roundrect(15, 13, 28, 28, 8, INK, PHOVER_A);
+  static const char *ICONS[] = { "pen", "chisel", "highlighter", "eraser" };
+  panel_roundrect(15, 13, 28, 28, 9, BAR_TOOL, 190);
   Rect ic = panel_rect(17, 15, 24, 24);
-  icon_stroke(&P.cov, ICONS[t], P.m + 21 * (float)UI, P.m + 19 * (float)UI, 16 * (float)UI, 2, ic);
+  icon_stroke(&P.cov, t == MARKER && fountain ? "pen-tool" : ICONS[t], P.m + 21 * (float)UI, P.m + 19 * (float)UI, 16 * (float)UI, 2, ic);
   panel_fill(ic, t < ERASER ? pens[t].color : TEXT, 255);
-  panel_text(TOOL_TITLES[t][TR], 52, 13 + (28 - 19.6) / 2, 19.6, 14, 1, 0, TEXT);
+  panel_text(t == MARKER && fountain ? row_name(R_MARKER) : TOOL_TITLES[t][TR], 52, 13 + (28 - 19.6) / 2, 19.6, 14, 1, 0, TEXT);
   for (int i = 0; i < P.nlines; i++) panel_hline(fabs(P.lines[i]), P.lines[i] < 0 ? 1 : 15, P.lines[i] < 0 ? PANEL_W - 1 : 275);
   for (int i = 0; i < P.n; i++) {
     Widget *w = &P.w[i];
     int hov = i == P.hovered;
     if (w->kind == W_THICK) { // a dot as big as the thickness, compared to the thickest (renderThickness)
-      double size = THICKNESS[t][w->key], d = lround(4 + 14 * size / THICKNESS[t][2]);
+      double size = preset(t, w->key), d = lround(4 + 14 * size / preset(t, 2));
       int on = pens[t].look.size == size;
       if (on) {
         panel_roundrect(w->x, w->y, w->w, w->h, 8, INK, SELECTED_A);
-        panel_roundrect(w->x, w->y, w->w, w->h, 8, TEXT, 255); // inset 1.5px ring: the outline, then the inside again
+        panel_roundrect(w->x, w->y, w->w, w->h, 8, ACCENT, 255); // inset 1.5px ring: the outline, then the inside again
         panel_roundrect(w->x + 1.5, w->y + 1.5, w->w - 3, w->h - 3, 6.5, SURFACE, 255);
-        panel_roundrect(w->x + 1.5, w->y + 1.5, w->w - 3, w->h - 3, 6.5, INK, SELECTED_A);
+        panel_roundrect(w->x + 1.5, w->y + 1.5, w->w - 3, w->h - 3, 6.5, ACCENT, SELECTED_A);
       } else if (hov) panel_roundrect(w->x, w->y, w->w, w->h, 8, INK, PHOVER_A);
       panel_disc(w->x + w->w / 2, w->y + w->h / 2, d / 2, pens[t].hl ? pens[t].color : TEXT, 255);
     } else if (w->kind == W_SLIDER) {
@@ -2665,25 +2767,28 @@ static void panel_paint(void) {
       panel_text(value, 275, w->y - 21.9, 18.2, 13, 0, 1, MUTED);
       double cy = w->y + 9, cx = w->x + 8 + f * (w->w - 16), r = P.dragging == i ? 8 * 1.12 : 8;
       panel_roundrect(w->x, cy - 2, w->w, 4, 2, INK, TRACK_A); // the track, filled up to the value
-      if (f > 0) panel_roundrect(w->x, cy - 2, f * w->w, 4, 2, TEXT, 255);
+      if (f > 0) panel_roundrect(w->x, cy - 2, f * w->w, 4, 2, ACCENT, 255);
       panel_disc(cx, cy + 1, r + 0.5, 0, 40); // the thumb: a ring on white, with a soft shadow
-      panel_disc(cx, cy, r, TEXT, 255);
+      if (hov || P.dragging == i) panel_disc(cx, cy, r + 4, ACCENT, 32);
+      panel_disc(cx, cy, r, ACCENT, 255);
       panel_disc(cx, cy, r - 2, SURFACE, 255);
     } else if (w->kind == W_CHECK) { // a label, and a switch on the right
       int on = check_on(w->key);
       panel_text(CHECK_LABEL[w->key][TR], 15, w->y + 9, 18.2, 13, 0, 0, TEXT);
       double sx = 245, sy = w->y + 9.1;
-      panel_roundrect(sx, sy, 30, 18, 9, on ? TEXT : INK, on ? 255 : TRACK_A);
-      double kx = sx + 2 + (on ? 12 : 0) + 7;
+      double progress = fmin(1, fmax(0, !!on + switch_offset[w->key]));
+      panel_roundrect(sx, sy, 30, 18, 9, INK, TRACK_A);
+      panel_roundrect(sx, sy, 30, 18, 9, ACCENT, (unsigned)lround(255 * progress));
+      double kx = sx + 9 + 12 * progress;
       panel_disc(kx, sy + 9 + 1, 7.3, 0, 40);
       panel_disc(kx, sy + 9, 7, SURFACE, 255);
     } else if (w->kind == W_SIZE) {
       if (w->key == 0) panel_text(L("Menu size", "Menü boyutu"), 15, w->y - 4 + 9, 18.2, 13, 0, 0, TEXT);
       int on = lround(UI * 100) == MENU_SIZES[w->key];
       if (on) {
-        panel_roundrect(w->x, w->y, w->w, w->h, 8, TEXT, 255);
+        panel_roundrect(w->x, w->y, w->w, w->h, 8, ACCENT, 255);
         panel_roundrect(w->x + 1.5, w->y + 1.5, w->w - 3, w->h - 3, 6.5, SURFACE, 255);
-        panel_roundrect(w->x + 1.5, w->y + 1.5, w->w - 3, w->h - 3, 6.5, INK, SELECTED_A);
+        panel_roundrect(w->x + 1.5, w->y + 1.5, w->w - 3, w->h - 3, 6.5, ACCENT, SELECTED_A);
       } else if (hov) panel_roundrect(w->x, w->y, w->w, w->h, 8, INK, PHOVER_A);
       char label[8];
       snprintf(label, sizeof label, "%d%%", MENU_SIZES[w->key]);
@@ -2810,10 +2915,19 @@ static void panel_press(double wx, double wy) {
   if (i < 0) return;
   Widget *w = &P.w[i];
   int t = P.tool;
-  if (w->kind == W_THICK) pens[t].look.size = THICKNESS[t][w->key];
+  if (w->kind == W_THICK) pens[t].look.size = preset(t, w->key);
   else if (w->kind == W_SLIDER) { P.dragging = i; set_slider(w, (wx - P.m) / UI); }
   else if (w->kind == W_CHECK) {
-    if (w->key == CK_SHARP) { // tapered ends, as the marker has by default (or SHARP_ENDS)
+    double *offset = &switch_offset[w->key];
+    *offset += check_on(w->key) ? 1 : -1;
+    animate(offset, 0, 185, 0, EASE_OUT, NULL);
+    if (w->key == CK_FOUNTAIN) {
+      swap_pen_style();
+      render_icons();
+      P.hovered = -1;
+      panel_build();
+      panel_place();
+    } else if (w->key == CK_SHARP) { // tapered ends, as the marker has by default (or SHARP_ENDS)
       InkLook *l = &pens[MARKER].look, *d = &pen_defaults[MARKER].look;
       int on = !check_on(CK_SHARP);
       l->taperStart = on ? (d->taperStart ? d->taperStart : SHARP_ENDS) : 0;
@@ -2826,6 +2940,7 @@ static void panel_press(double wx, double wy) {
   } else if (w->kind == W_SIZE) { set_ui_scale(MENU_SIZES[w->key] / 100.0); return; }
   else if (w->kind == W_RESET) {
     if (t == ERASER) { S.eraser_r = ERASER_RADIUS; S.erase_hl_only = 0; }
+    else if (t == MARKER && fountain) pens[t].look = fountain_default;
     else { pens[t] = pen_defaults[t]; S.reshape |= 1 << t; render_icons(); }
   }
   P.dirty = 1;
@@ -2852,10 +2967,10 @@ static void apply_reshape(void) {
   Rect r = { 0, 0, 0, 0 };
   for (int i = 0; i < S.nstrokes; i++) {
     Stroke *st = &S.strokes[i];
-    if (st->shape || !(S.reshape >> st->pen & 1)) continue;
+    if (st->shape || ink_fountain(&st->look) || !(S.reshape >> st->pen & 1)) continue;
     if (st->alive) r = rect_union(r, st->box);
     double size = st->look.size;
-    st->look = pens[st->pen].look;
+    st->look = st->pen == MARKER && fountain ? alternate : pens[st->pen].look;
     st->look.size = size;
     st->box = ink_bounds(st->pts.p, st->pts.n, &st->look);
     if (st->alive) r = rect_union(r, st->box);
@@ -3264,8 +3379,15 @@ static void tick(double now) {
     else if (a->v == &P.shown) panel_place();
     else if (a->v == &T.shown) toast_opacity();
     else if (a->v == &S.snip.flash) mark(S.snip.sel);
-    else if (a->v >= M.hover && a->v < M.hover + NROWS) mark_menu_row((int)(a->v - M.hover));
-    else M.dirty = 1;
+    else if (a->v == &M.tap) mark_menu_row(M.tapped);
+    else {
+      int key = 0, r = 0;
+      while (key < CK_COUNT && a->v != &switch_offset[key]) key++;
+      while (r < NROWS && a->v != &M.hover[r]) r++;
+      if (key < CK_COUNT) P.dirty = 1;
+      else if (r < NROWS) mark_menu_row(r);
+      else M.dirty = 1;
+    }
     if (p >= 1) { a->on = 0; if (a->done) a->done(); }
   }
   if (M.gliding) glide_step(now);
@@ -3517,7 +3639,7 @@ static void save_drawing(void) {
 static int finite_look(const InkLook *l) {
   const double v[] = { l->size, l->stabilizer, l->smoothing, l->cornerAngle, l->thinning, l->taperStart, l->taperEnd, l->nibAngle, l->nibEdge };
   for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) if (!isfinite(v[i]) || fabs(v[i]) > 1e4) return 0;
-  return l->size > 0 && l->size <= 400 && (l->nib == 0 || l->nib == 1);
+  return (!ink_fountain(l) || l->nibEdge <= 1) && l->size > 0 && l->size <= 400 && (l->nib == 0 || l->nib == 1);
 }
 
 // Loads the last drawing as cleared (Undo brings it back). Anything malformed ends the reading there.
@@ -3661,6 +3783,7 @@ static volatile sig_atomic_t stop_requested;
 static void on_signal(int sig) { (void)sig; stop_requested = 1; }
 
 int main(int argc, char **argv) {
+  reduced_motion = getenv("MATHBOARD_REDUCED_MOTION") != NULL;
   int toggle = 0;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--toggle")) toggle = 1;

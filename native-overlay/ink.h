@@ -10,6 +10,9 @@ typedef struct {
   double size, stabilizer, smoothing, cornerAngle, thinning, taperStart, taperEnd;
   int nib; double nibAngle, nibEdge; // nib: a flat calligraphy nib at nibAngle degrees, nibEdge thick
 } InkLook;
+// A round pen with nibEdge > 0 is the fountain pen, whose widths ink.c works out itself (fountain_radii).
+// Zero keeps the marker's profile and the saved drawing layout.
+static inline int ink_fountain(const InkLook *s) { return !s->nib && s->nibEdge > 0; }
 
 #define INK_OUTLINE_TOLERANCE 0.05
 
@@ -30,6 +33,8 @@ void ink_points(const InkPt *raw, int n, const InkLook *look, InkPts *out);
 int ink_settled(const InkPt *pts, int n, int frozen, const InkLook *look);
 // Draw points [from, to) of a stroke's outline into a mask.
 void ink_raster(const InkPt *pts, int n, const InkLook *look, int from, int to, double tolerance, Cover *m, Rect clip);
+// The same for a stroke still being drawn: its end isn't tapered yet (the fountain pen's point forms on lifting).
+void ink_raster_live(const InkPt *pts, int n, const InkLook *look, int from, int to, double tolerance, Cover *m, Rect clip);
 // Where a stroke can draw.
 Rect ink_bounds(const InkPt *pts, int n, const InkLook *look);
 // The kept points and radii of an outline, for tests: writes up to cap of each, returns the count.

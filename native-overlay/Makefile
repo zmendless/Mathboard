@@ -39,11 +39,14 @@ tests/inktest: tests/inktest.c ink.c raster.c ink.h raster.h
 	$(CC) -std=gnu11 $(CFLAGS) $(WARN) -o $@ tests/inktest.c ink.c raster.c -lm
 tests/shapetest: tests/shapetest.c shapes.c raster.c shapes.h raster.h
 	$(CC) -std=gnu11 $(CFLAGS) $(WARN) -o $@ tests/shapetest.c shapes.c raster.c -lm
-test: tests/inktest tests/shapetest
+tests/fountain: tests/fountain.c ink.c raster.c ink.h raster.h
+	$(CC) -std=gnu11 $(CFLAGS) $(WARN) -o $@ tests/fountain.c ink.c raster.c -lm
+test: tests/inktest tests/shapetest tests/fountain
+	./tests/fountain
 	node tests/compare.mjs
 	node tests/compare-shapes.mjs
 
 clean:
 	$(RM) -r dist
-	$(RM) mathboard-overlay mathboard-overlay-pardus tests/inktest tests/shapetest
+	$(RM) mathboard-overlay mathboard-overlay-pardus tests/inktest tests/shapetest tests/fountain
 .PHONY: pardus dist test clean

@@ -40,6 +40,7 @@
   const MIN_STRING = 0.1;
   const STRING_GROW = 0.25;
   const STRING_SHRINK = 1;
+  const PATH_SLACK = 3; // px: how far the brush's target must be before it moves (pull)
   const SNAP_HOLD_MS = 550;
   const SNAP_MAX_LENGTH = 5000;
   const SNAP_STILL_PX = 6;
@@ -1467,11 +1468,27 @@
     return g.stringLen;
   }
 
+  // The brush heads for the place the pointer was a string's length ago along its own path, not straight for the
+  // pointer: so it goes round a sharp turn (the top of an m, a cusp) instead of cutting across it. It moves only
+  // once that place is PATH_SLACK away (or the string's length, if shorter), which keeps small tremors out of the line.
   function pull(g, t) {
-    const dx = g.cursor.x - g.brush.x, dy = g.cursor.y - g.brush.y;
-    const dist = Math.hypot(dx, dy), len = stringLength(g);
-    if (dist <= len) return;
-    const k = (dist - len) / dist;
+    const len = stringLength(g), H = g.cursors;
+    let tx = g.cursor.x, ty = g.cursor.y, rem = len;
+    for (let i = H.length - 1; i > 0 && rem > 0; i--) {
+      const seg = Math.hypot(H[i].x - H[i - 1].x, H[i].y - H[i - 1].y);
+      if (seg >= rem) {
+        const f = rem / seg;
+        tx = H[i].x + (H[i - 1].x - H[i].x) * f;
+        ty = H[i].y + (H[i - 1].y - H[i].y) * f;
+        break;
+      }
+      rem -= seg;
+      tx = H[i - 1].x; ty = H[i - 1].y;
+    }
+    const dx = tx - g.brush.x, dy = ty - g.brush.y;
+    const dist = Math.hypot(dx, dy), slack = Math.min(PATH_SLACK, len); // no string: no lag
+    if (dist <= slack) return;
+    const k = (dist - slack) / dist;
     g.brush.x += dx * k;
     g.brush.y += dy * k;
     emit(g, t);

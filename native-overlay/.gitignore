@@ -4,3 +4,4 @@ mathboard-overlay-pardus.rejected
 tests/inktest
 tests/shapetest
 dist/
+tests/fountain
