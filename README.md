@@ -45,6 +45,7 @@ Values and functions you set (`a = 3`, `f(x) = x²`) are used everywhere after. 
 
 ## Drawing
 
+- **Export this board as PNG** includes content outside the current view.
 - Smooth mouse ink with a stabiliser, tapered ends, and a calligraphy nib.
 - Hold still at the end of a stroke and it snaps to a line, arrow, circle, rectangle or triangle.
 - A chisel-tip highlighter, sticky notes, pictures, and dotted, lined or squared paper.
